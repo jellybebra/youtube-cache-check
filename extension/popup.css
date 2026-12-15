@@ -1,0 +1,16 @@
+* { box-sizing: border-box }
+html, body { width: 352px; min-width: 352px; margin: 0 }
+body { padding: 10px 14px 12px; font: 14px/1.4 system-ui; color: #172336 }
+header { display: flex; align-items: center; justify-content: space-between }
+h1 { margin: 0; font-size: 17px; white-space: nowrap }
+p { margin: 0; color: #506078 }
+#status:not(:empty) { margin-top: 8px }
+ul { padding: 0; margin: 0; list-style: none; max-height: 340px; overflow: auto }
+li { border-top: 1px solid #dfe4ec; margin-top: 8px; padding-top: 8px; font-size: 13px }
+strong { display: block; font: 600 14px/1.4 monospace; overflow-wrap: anywhere; margin-bottom: 3px }
+li p { font-size: 12px; margin-top: 2px }
+button { border: 0; border-radius: 6px; padding: 5px 10px; font: 13px/1.4 system-ui; white-space: nowrap; color: #304568; background: #edf1f7; cursor: pointer }
+#copy { display: block; margin: 10px 0 0 auto; background: #1857b8; color: white }
+#copy:disabled { display: none }
+button:hover:enabled { filter: brightness(.92) }
+button:disabled { opacity: .55; cursor: default }
