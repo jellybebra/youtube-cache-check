@@ -1,4 +1,4 @@
-import { apply, empty, record, sample, suspects } from './monitor.mjs'
+import { apply, buffering, empty, expire, record, sample, SLOW_MS, suspects } from './monitor.mjs'
 
 // A single writer orders lifecycle events, snapshots and clears across tabs.
 let tail = Promise.resolve()
@@ -12,8 +12,8 @@ const { session, local } = chrome.storage
 
 async function read() {
   const monitor = (await session.get('monitor')).monitor ?? empty()
+  monitor.evidence ??= []
   if (Array.isArray(monitor.recent)) {
-    // Commit the marker with the counts so a session write retry cannot double them.
     const { journal = {}, importedV1 } = await local.get(['journal', 'importedV1'])
     if (!importedV1) {
       for (const row of monitor.recent) {
@@ -27,12 +27,38 @@ async function read() {
   return monitor
 }
 
-async function journalSnapshot() {
-  return (await local.get('journal')).journal ?? {}
+let timer
+function schedule(monitor) {
+  clearTimeout(timer)
+  const starts = monitor.pending.filter(item => !item.responded && item.reason !== 'slow')
+    .map(item => item.start)
+  if (starts.length) {
+    timer = setTimeout(() => enqueue(checkPending), Math.max(0, Math.min(...starts) + SLOW_MS - Date.now()))
+  }
 }
 
-// Import available 1.0 data even before the first request or popup.
-enqueue(read)
+async function save(monitor, episodes) {
+  schedule(monitor)
+  await session.set({ monitor })
+  if (!episodes.length) return
+  const { journal = {}, unknown = 0 } = await local.get(['journal', 'unknown'])
+  let missing = unknown
+  for (const episode of episodes) {
+    if (episode.reason === 'unknown') missing++
+    else record(journal, episode)
+  }
+  await local.set({ journal, unknown: missing })
+}
+
+async function checkPending() {
+  const monitor = await read()
+  const episodes = expire(monitor, Date.now())
+  if (episodes.length) await save(monitor, episodes)
+  else schedule(monitor)
+}
+
+// Restore deadlines if Chrome stopped the service worker.
+enqueue(checkPending)
 
 const filter = {
   urls: ['https://*.googlevideo.com/videoplayback*'],
@@ -51,26 +77,38 @@ for (const [name, stage] of Object.entries({
     enqueue(async () => {
       const monitor = await read()
       const episode = apply(monitor, event)
-      await session.set({ monitor })
-      if (episode) {
-        const journal = await journalSnapshot()
-        record(journal, episode)
-        await local.set({ journal })
-      }
+      await save(monitor, episode ? [episode] : [])
     })
   }, filter)
 }
 
 chrome.runtime.onMessage.addListener((command, sender, reply) => {
-  if (sender.id !== chrome.runtime.id || !['list', 'clear'].includes(command)) return
+  if (sender.id !== chrome.runtime.id) return
+  if (command?.type === 'buffering') {
+    const { start, time } = command
+    const tab = sender.tab?.id
+    if (!(tab >= 0) || !Number.isFinite(start) || !Number.isFinite(time) || time - start < 4000) return
+    enqueue(async () => {
+      const monitor = await read()
+      const episode = buffering(monitor, {
+        tab, frame: sender.frameId, document: sender.documentId, start, time
+      })
+      if (episode) await save(monitor, [episode])
+    }).then(() => reply(true), () => reply(false))
+    return true
+  }
+  if (sender.tab && !sender.url?.startsWith(chrome.runtime.getURL(''))) return
+  if (!['list', 'clear'].includes(command)) return
   enqueue(async () => {
     if (command === 'clear') {
-      await session.remove('monitor')
-      await local.remove(['journal', 'importedV1'])
-      return []
+      clearTimeout(timer)
+      await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
+      await local.remove(['journal', 'importedV1', 'unknown'])
+      return { rows: [], unknown: 0 }
     }
-    await read()
-    return suspects(await journalSnapshot())
+    await checkPending()
+    const { journal = {}, unknown = 0 } = await local.get(['journal', 'unknown'])
+    return { rows: suspects(journal), unknown }
   }).then(reply, () => reply(null))
   return true
 })

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "YouTube · Проверка CDN",
-  "description": "Показывает хосты при буферизации видео, повторных сбоях и задержках ответа.",
-  "version": "1.2.0",
+  "description": "Показывает хосты при сбоях и задержках видео, считает эпизоды для каждого CDN.",
+  "version": "1.2.1",
   "minimum_chrome_version": "102",
   "permissions": ["webRequest", "storage"],
   "host_permissions": ["https://*.youtube.com/*", "https://*.googlevideo.com/*"],

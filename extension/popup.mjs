@@ -2,38 +2,55 @@ const list = document.querySelector('ul')
 const copy = document.querySelector('#copy')
 const clear = document.querySelector('#clear')
 const status = document.querySelector('#status')
+const missing = document.querySelector('#missing')
+let hosts = []
 
-async function refresh(command) {
-  copy.disabled = clear.disabled = true
+function render(row) {
+  const li = document.createElement('li')
+  const name = document.createElement('strong')
+  name.textContent = row.host
+  const total = document.createElement('b')
+  total.textContent = '×' + row.total
+  const details = document.createElement('p')
+  for (const [label, value] of [
+    ['Сеть', row.network], ['HTTP 5xx', row.server],
+    ['Ответ ≥ 3 с', row.slow], ['Буферизация', row.buffering]
+  ]) {
+    if (!value) continue
+    const part = document.createElement('span')
+    part.textContent = label + ' · ' + value
+    details.append(part)
+  }
+  const last = document.createElement('time')
+  last.textContent = row.lastAt == null ? 'Время неизвестно' : new Date(row.lastAt).toLocaleString('ru-RU')
+  li.append(name, total, details, last)
+  return li
+}
+
+async function refresh(command = 'list') {
   try {
-    const rows = await chrome.runtime.sendMessage(command)
-    if (!Array.isArray(rows)) throw Error()
-    list.replaceChildren()
-    for (const { host, network, server, slow, lastAt } of rows) {
-      const li = document.createElement('li')
-      const name = document.createElement('strong')
-      name.textContent = host
-      const last = document.createElement('p')
-      last.textContent = lastAt == null ? 'Время неизвестно' : new Date(lastAt).toLocaleString('ru-RU')
-      li.append(name, `Сеть: ${network} · HTTP 5xx: ${server} · Задержки: ${slow}`, last)
-      list.append(li)
-    }
-    status.textContent = rows.length ? '' : 'Сбоев пока нет'
+    const { rows, unknown } = await chrome.runtime.sendMessage(command)
+    list.replaceChildren(...rows.map(render))
+    hosts = rows.map(row => row.host)
+    missing.textContent = unknown ? 'Зависания без известного CDN · ' + unknown : ''
+    status.textContent = rows.length || unknown ? '' : 'Сбоев пока нет'
     copy.disabled = !rows.length
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(rows.map(row => row.host).join('\n'))
-        status.textContent = 'Домены скопированы'
-      } catch {
-        status.textContent = 'Не удалось скопировать домены'
-      }
-    }
+    clear.disabled = !rows.length && !unknown
   } catch {
-    list.replaceChildren()
-    status.textContent = 'Ошибка хранилища'
-  } finally {
-    clear.disabled = false
+    status.textContent = 'Не удалось прочитать журнал'
+  }
+}
+
+copy.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(hosts.join('\n'))
+    status.textContent = 'Домены скопированы'
+  } catch {
+    status.textContent = 'Не удалось скопировать домены'
   }
 }
 clear.onclick = () => refresh('clear')
-refresh('list')
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && (changes.journal || changes.unknown)) refresh()
+})
+refresh()

@@ -14,17 +14,15 @@
     waits.delete(video)
   }
 
-  function observe(event) {
-    const video = event.target
-    if (!event.isTrusted || !(video instanceof HTMLVideoElement)) return
+  function observe(video) {
     if (!waiting(video)) return cancel(video)
     const position = video.currentTime
     if (waits.get(video)?.position === position) return
     cancel(video)
     const start = Date.now()
     const timer = setTimeout(() => {
-      if (!waiting(video) || video.currentTime !== position) return cancel(video)
-      // Keep the entry until playback resumes so repeated stalled events count once.
+      if (!waiting(video) || video.currentTime !== position) return observe(video)
+      // Keep the entry until playback resumes so repeated events count once.
       if (chrome.runtime?.id) {
         chrome.runtime.sendMessage({ type: 'buffering', start, time: Date.now() }).catch(() => {})
       }
@@ -32,13 +30,14 @@
     waits.set(video, { position, timer })
   }
 
-  for (const type of ['waiting', 'stalled']) document.addEventListener(type, observe, true)
-  for (const type of ['playing', 'pause', 'seeking', 'seeked', 'ended', 'emptied', 'error', 'abort', 'loadstart']) {
+  for (const type of ['play', 'waiting', 'stalled', 'seeked', 'loadstart', 'timeupdate']) {
+    document.addEventListener(type, event => {
+      if (event.isTrusted && event.target instanceof HTMLVideoElement) observe(event.target)
+    }, true)
+  }
+  for (const type of ['playing', 'pause', 'seeking', 'ended', 'emptied', 'error', 'abort']) {
     document.addEventListener(type, event => {
       if (event.isTrusted) cancel(event.target)
     }, true)
   }
-  chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (sender.id === chrome.runtime.id && message === 'buffering-ready') reply(true)
-  })
 })()

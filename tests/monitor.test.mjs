@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { apply, empty, record, sample, suspects } from '../extension/monitor.mjs'
+import { apply, buffering, empty, expire, record, sample, suspects } from '../extension/monitor.mjs'
 
 const host = 'rr1---sn-example.googlevideo.com'
 const base = {
@@ -32,7 +32,7 @@ test('only YouTube tab playback, no query or initiator retained', () => {
   ]) assert.equal(sample('start', { ...base, ...fields }), undefined)
   const state = fixture()
   send(state, 'start', { type: 'media', method: 'POST', initiator: 'https://youtube.com' })
-  assert.deepEqual(state.pending, [{ id: '1', host, start: 10 }])
+  assert.deepEqual(state.pending, [{ id: '1', host, start: 10, tab: 1, frame: 0, document: undefined }])
 })
 
 test('latency to first response, not completion, distinct terminal events', () => {
@@ -41,36 +41,38 @@ test('latency to first response, not completion, distinct terminal events', () =
   finish(state, 3000)
   send(state, 'done', { statusCode: 206 })
   finish(state, 3001)
-  assert.deepEqual(suspects(state.journal), [])
+  assert.equal(suspects(state.journal)[0].total, 2)
   finish(state, 3100)
-  assert.deepEqual(suspects(state.journal), [{ host, network: 0, server: 0, slow: 3, lastAt: 90000 }])
+  assert.deepEqual(suspects(state.journal), [{ host, network: 0, server: 0, slow: 3, total: 3, lastAt: 3110 }])
 })
 
 test('ignore seeks, auth errors, redirects, cache and local failures', () => {
   const state = fixture()
   for (const status of [401, 403, 407, 429]) finish(state, 5000, status)
   for (const error of ['ERR_ABORTED', 'ERR_BLOCKED_BY_CLIENT', 'ERR_INTERNET_DISCONNECTED'])
-    finish(state, 5000, 200, 'net::' + error)
+    finish(state, 50, 200, 'net::' + error)
   for (const stage of ['redirect', 'done']) {
     send(state, 'start')
     send(state, stage, { statusCode: 503, fromCache: stage === 'done' })
     send(state, 'done', { statusCode: 503 })
   }
-  assert.deepEqual(state, fixture())
+  assert.deepEqual(state.journal, {})
+  assert.equal(state.pending.length, 0)
 })
 
 test('mixed failures count once, slow 5xx stays a server failure', () => {
   const state = fixture()
   finish(state, 4000, 503)
-  assert.deepEqual(suspects(state.journal), [])
+  assert.equal(suspects(state.journal)[0].total, 1)
   send(state, 'start')
   send(state, 'error', { error: 'net::ERR_CONNECTION_RESET' })
-  assert.deepEqual(suspects(state.journal), [{ host, network: 1, server: 1, slow: 0, lastAt: 90000 }])
+  assert.deepEqual(suspects(state.journal), [{ host, network: 1, server: 1, slow: 0, total: 2, lastAt: 4010 }])
   for (let i = 0; i < 300; i++) send(state, 'start', { requestId: String(i) })
   assert.equal(state.pending.length, 128)
 })
 
-test('worker and popup entry points, concurrent writes, restart, copy and clear', async () => {
+test('worker and popup entry points, concurrent writes, restart, copy and clear', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10 })
   const events = {}
   let data = {}
   const disk = {}
@@ -98,7 +100,7 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
       events[name] = fn
     }
   }]))
-  globalThis.chrome = { runtime, storage: { session, local }, webRequest }
+  globalThis.chrome = { runtime, storage: { session, local, onChanged: { addListener() {} } }, webRequest }
   await import('../extension/worker.mjs')
   const requests = Array.from({ length: 12 }, (_, i) => ({
     ...base, requestId: String(i), tabId: i + 1,
@@ -109,8 +111,8 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
   assert.equal(data.monitor.pending.length, 12)
   await import('../extension/worker.mjs?restart')
   for (const d of requests) events.onErrorOccurred({ ...d, error: 'net::ERR_TIMED_OUT' })
-  assert.deepEqual((await runtime.sendMessage('list')).map(r => r.network), [8, 4])
-  assert.deepEqual(data.monitor, empty())
+  assert.deepEqual((await runtime.sendMessage('list')).rows.map(r => r.network), [8, 4])
+  assert.deepEqual(data.monitor.pending, [])
   assert.deepEqual(disk.journal[host], { network: 8, server: 0, slow: 0, lastAt: 10 })
   const before = structuredClone(disk)
   for (let i = 0; i < 250; i++) {
@@ -125,7 +127,7 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
   data = {}
   await import('../extension/worker.mjs?browserRestart')
   events.onCompleted({ ...base, statusCode: 500 })
-  assert.deepEqual((await runtime.sendMessage('list')).map(r => r.network), [8, 4])
+  assert.deepEqual((await runtime.sendMessage('list')).rows.map(r => r.network), [8, 4])
   assert.deepEqual(disk, before)
 
   const nodes = {}
@@ -134,7 +136,7 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
     querySelector(selector) { return nodes[selector] ??= this.createElement() },
     createElement() { return {
       children: [], append(...args) { this.children.push(...args) },
-      replaceChildren() { this.children = [] }
+      replaceChildren(...args) { this.children = args }
     } }
   }
   Object.defineProperty(globalThis.navigator, 'clipboard', {
@@ -151,15 +153,15 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
   events.onCompleted({ ...hidden, statusCode: 500 })
   await nodes['#clear'].onclick()
   assert.deepEqual(disk, {})
-  assert.deepEqual(data, {})
+  assert.deepEqual(data.monitor, { ...empty(), clearedAt: 10 })
   assert.equal(nodes['#copy'].disabled, true)
   assert.equal(nodes.ul.children.length, 0)
   events.onCompleted({ ...base, statusCode: 500 })
   await runtime.sendMessage('list')
-  assert.deepEqual(data.monitor, empty())
+  assert.deepEqual(data.monitor.pending, [])
 
   await import('../extension/worker.mjs?afterClear')
-  assert.deepEqual(await runtime.sendMessage('list'), [])
+  assert.deepEqual(await runtime.sendMessage('list'), { rows: [], unknown: 0 })
   assert.deepEqual(disk, {})
 
   data = { monitor: { pending: [{ id: '1', host, start: 10 }], recent: [
@@ -167,29 +169,118 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
     { host: base.url, reason: 'slow' }, { host, reason: 'invalid' }
   ] } }
   await import('../extension/worker.mjs?upgrade')
-  const migrated = [{ host, network: 1, server: 1, slow: 0, lastAt: null }]
-  assert.deepEqual(await runtime.sendMessage('list'), migrated)
+  const migrated = [{ host, network: 1, server: 1, slow: 0, total: 2, lastAt: null }]
+  assert.deepEqual((await runtime.sendMessage('list')).rows, migrated)
   assert.deepEqual(Object.keys(disk.journal), [host])
   assert.equal('recent' in data.monitor, false)
   // Simulate interruption after the local write but before session cleanup.
   data.monitor.recent = [{ host, reason: 'network' }, { host, reason: 'server' }]
   await import('../extension/worker.mjs?again')
-  assert.deepEqual(await runtime.sendMessage('list'), migrated)
+  assert.deepEqual((await runtime.sendMessage('list')).rows, migrated)
   events.onCompleted({ ...base, statusCode: 503, timeStamp: 12345 })
-  assert.deepEqual(await runtime.sendMessage('list'), [{ ...migrated[0], server: 2, lastAt: 12345 }])
+  assert.deepEqual((await runtime.sendMessage('list')).rows, [{ ...migrated[0], server: 2, total: 3, lastAt: 12345 }])
   await runtime.sendMessage('clear')
   assert.deepEqual(disk, {})
-  assert.deepEqual(data, {})
+  assert.deepEqual(data.monitor, { ...empty(), clearedAt: 10 })
+
+  const report = (tabId, start) => new Promise(resolve => {
+    receive({ type: 'buffering', start, time: start + 4000 },
+      { id: 'test', frameId: 0, tab: { id: tabId } }, resolve)
+  })
+  events.onBeforeRequest(base)
+  events.onErrorOccurred({ ...base, timeStamp: 1100, error: 'net::ERR_ABORTED' })
+  await report(2, 20)
+  await report(1, 20)
+  await report(1, 20)
+  const snapshot = await runtime.sendMessage('list')
+  assert.equal(snapshot.unknown, 1)
+  assert.equal(snapshot.rows[0].buffering, 1)
+  assert.equal(snapshot.rows[0].total, 1)
+  await runtime.sendMessage('clear')
+  await report(1, 5)
+  assert.deepEqual(await runtime.sendMessage('list'), { rows: [], unknown: 0 })
 })
 
-test('hidden episodes accumulate independently and retain the latest time', () => {
+test('show first incident and sort by frequency, then latest time', () => {
   const journal = {}
   const other = host.replace('rr1', 'rr2')
   record(journal, { host, reason: 'slow', time: 100 })
-  record(journal, { host, reason: 'slow', time: 200 })
-  record(journal, { host, reason: 'network', time: 300 })
+  assert.equal(suspects(journal)[0].total, 1)
   record(journal, { host: other, reason: 'server', time: 400 })
-  assert.deepEqual(suspects(journal), [])
+  assert.equal(suspects(journal)[0].host, other)
+  record(journal, { host, reason: 'network', time: 300 })
   record(journal, { host, reason: 'server', time: 250 })
-  assert.deepEqual(suspects(journal), [{ host, network: 1, server: 1, slow: 2, lastAt: 300 }])
+  assert.deepEqual(suspects(journal)[0], { host, network: 1, server: 1, slow: 1, total: 3, lastAt: 300 })
+})
+
+test('pending requests become visible, and late errors replace the delay', () => {
+  for (const reason of ['network', 'server', 'slow']) {
+    const state = fixture()
+    send(state, 'start')
+    assert.deepEqual(expire(state, 3009), [])
+    for (const episode of expire(state, 3010)) record(state.journal, episode)
+    assert.equal(state.journal[host].slow, 1)
+    assert.deepEqual(expire(state, 3500), [])
+    if (reason === 'server') send(state, 'response', { statusCode: 503, timeStamp: 3900 })
+    send(state, 'error', { timeStamp: 4000, error: reason === 'network' ? 'net::ERR_TIMED_OUT' : 'net::ERR_ABORTED' })
+    assert.equal(suspects(state.journal)[0].total, 1)
+    assert.equal(state.journal[host][reason], 1)
+  }
+})
+
+const wait = { tab: 1, frame: 0, start: 500, time: 4500 }
+
+test('a late abort counts without a player signal, a quick abort needs a matching stall', () => {
+  const state = fixture()
+  send(state, 'start')
+  send(state, 'error', { timeStamp: 3010, error: 'net::ERR_ABORTED' })
+  assert.equal(state.journal[host].slow, 1)
+  assert.equal(buffering(state, wait), undefined)
+
+  const switched = fixture()
+  send(switched, 'start', { documentId: 'original' })
+  send(switched, 'error', { timeStamp: 1500, error: 'net::ERR_ABORTED' })
+  send(switched, 'start', { requestId: '2', timeStamp: 1600, url: base.url.replace('rr1', 'rr2') })
+  assert.deepEqual(switched.journal, {})
+  for (const fields of [{ tab: 2 }, { frame: 1 }, { start: 3000, time: 7000, tab: 2 }]) {
+    assert.equal(buffering(switched, { ...wait, ...fields }).reason, 'unknown')
+  }
+  const episode = buffering(switched, { ...wait, document: 'original' })
+  assert.equal(episode.host, host)
+  assert.equal(episode.reason, 'buffering')
+  assert.equal(buffering(switched, wait), undefined)
+})
+
+test('unrelated or stale evidence cannot identify a CDN', () => {
+  const state = fixture()
+  send(state, 'start', { documentId: 'previous' })
+  send(state, 'error', { timeStamp: 1200, error: 'net::ERR_ABORTED' })
+  assert.equal(buffering(state, { ...wait, document: 'new' }).reason, 'unknown')
+  assert.equal(buffering(state, { ...wait, start: 2400, time: 6400 }).reason, 'unknown')
+  state.clearedAt = 2000
+  assert.equal(buffering(state, wait), undefined)
+})
+
+test('a stuck response body counts once even when it subsequently fails', () => {
+  const state = fixture()
+  send(state, 'start')
+  send(state, 'response', { statusCode: 206, timeStamp: 30 })
+  assert.deepEqual(expire(state, 4500), [])
+  record(state.journal, buffering(state, wait))
+  assert.equal(state.journal[host].buffering, 1)
+  send(state, 'error', { error: 'net::ERR_CONNECTION_RESET', timeStamp: 5100 })
+  assert.equal(state.journal[host].buffering, 0)
+  assert.equal(state.journal[host].network, 1)
+  assert.equal(suspects(state.journal)[0].total, 1)
+})
+
+test('a long successful transfer needs a matching stall to count', () => {
+  const state = fixture()
+  send(state, 'start')
+  send(state, 'response', { statusCode: 206, timeStamp: 20 })
+  send(state, 'done', { statusCode: 206, timeStamp: 3900 })
+  assert.deepEqual(state.journal, {})
+  assert.equal(buffering(state, wait).host, host)
+  send(state, 'start', { timeStamp: 20000 })
+  assert.equal(state.evidence.length, 0)
 })
