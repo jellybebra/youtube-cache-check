@@ -1,3 +1,5 @@
+import { pickEdge, edge, combine, probe } from './recovery.mjs'
+import { wire, handle, offer, stopAll, recover } from './attempts.mjs'
 import { add, bucket, classify, origins, parseArchive, parseCDN, WEEK } from './journal.mjs'
 import { apply, buffering, empty, expire, record, sample, SLOW_MS, suspects } from './monitor.mjs'
 
@@ -11,9 +13,17 @@ function enqueue(operation) {
 
 const { session, local } = chrome.storage
 let paused = false
-let profile = ''
+let profile = '',
+  version = '',
+  excluded = [],
+  assist = true
+wire(enqueue)
 enqueue(async () => {
-  paused = !!(await local.get('paused')).paused
+  const prefs = await local.get(['paused', 'assist'])
+  paused = !!prefs.paused
+  assist = prefs.assist !== false
+  if (paused || !assist) await stopAll()
+  else await recover()
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   await prune()
   await connect()
@@ -55,7 +65,12 @@ async function save(monitor, episodes) {
   let missing = unknown
   for (const episode of episodes) {
     if (episode.reason === 'unknown') missing++
-    else record(journal, episode)
+    else {
+      record(journal, episode)
+      const row = journal[episode.host]
+      if (row && !profile && !version) delete row.context
+      else if (row) row.context = [version && 'V2DPI ' + version, profile].filter(Boolean).join(' · ')
+    }
   }
   await local.set({ journal, unknown: missing })
 }
@@ -72,7 +87,7 @@ async function checkPending() {
 enqueue(checkPending)
 
 const filter = {
-  urls: ['https://*.googlevideo.com/videoplayback*'],
+  urls: ['https://*.googlevideo.com/videoplayback*', 'https://*.c.youtube.com/videoplayback*'],
   types: ['media', 'xmlhttprequest'],
 }
 for (const [name, stage] of Object.entries({
@@ -96,6 +111,10 @@ for (const [name, stage] of Object.entries({
 
 chrome.runtime.onMessage.addListener((command, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return
+  if (sender.tab && ['retry', 'resume', 'verdict', 'cancelRetry'].includes(command?.type)) {
+    enqueue(() => !paused && assist && handle(command, sender, excluded)).then(reply, () => reply(false))
+    return true
+  }
   if (command?.type === 'buffering') {
     const { start, time } = command
     const tab = sender.tab?.id
@@ -103,38 +122,97 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     enqueue(async () => {
       const monitor = await read()
       if (paused) return
-      const episode = buffering(monitor, {
+      const stall = {
         tab,
         frame: sender.frameId,
         document: sender.documentId,
         start,
         time,
-      })
+      }
+      const episode = buffering(monitor, stall)
       if (episode) await save(monitor, [episode])
-    }).then(
-      () => reply(true),
-      () => reply(false),
-    )
+      if (assist) return offer(sender, pickEdge(monitor, stall, excluded))
+    }).then(reply, () => reply(false))
     return true
   }
   if (sender.url?.split('?')[0] !== chrome.runtime.getURL('popup.html')) return
+  if (command.type === 'check') {
+    // Network probes must not hold up the webRequest event queue.
+    const host = command.host
+    enqueue(async () => {
+      const { journal = {}, previousCDN = {} } = await local.get(['journal', 'previousCDN'])
+      const row = combine(journal, previousCDN)[host]
+      return !paused && edge.test(host) && !excluded.includes(host) && row?.lastAt
+    })
+      .then(async (lastAt) => {
+        if (!lastAt) return false
+        const [result, control] = await Promise.all([probe(host), probe('www.youtube.com')])
+        return enqueue(async () => {
+          const { journal = {}, previousCDN = {} } = await local.get(['journal', 'previousCDN'])
+          if (paused || combine(structuredClone(journal), previousCDN)[host]?.lastAt !== lastAt) return false
+          journal[host] ??= { network: 0, server: 0, slow: 0 }
+          journal[host].check = { result, control, at: Date.now() }
+          await local.set({ journal })
+          return true
+        })
+      })
+      .then(reply, () => reply(false))
+    return true
+  }
   enqueue(async () => {
     await flush()
     switch (command?.type) {
+      case 'assist':
+        assist = !!command.value
+        await local.set({ assist })
+        if (!assist) await stopAll()
+        break
+      case 'archiveCDN': {
+        const {
+          journal = {},
+          previousCDN = {},
+          past = [],
+        } = await local.get(['journal', 'previousCDN', 'past'])
+        const merged = combine(structuredClone(journal), previousCDN)
+        const monitor = await read()
+        for (const { host, lastAt } of command.entries) {
+          const row = merged[host]
+          if (!row || row.lastAt !== lastAt || row.retry?.status === 'Проверяем…') continue
+          past.unshift({ ...row, host, archivedAt: Date.now() })
+          delete journal[host]
+          delete previousCDN[host]
+          monitor.pending = monitor.pending.filter((r) => r.host !== host)
+          monitor.evidence = monitor.evidence.filter((r) => r.host !== host)
+        }
+        await local.set({ journal, previousCDN, past: past.slice(0, 1000) })
+        await session.set({ monitor })
+        break
+      }
       case 'clear':
+        await stopAll()
         clearTimeout(timer)
         await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
         await local.remove(
           (await keys()).filter(
             (k) =>
               /^b\d+$/.test(k) ||
-              ['journal', 'unknown', 'events', 'archive', 'rows', 'importedV1', 'previousCDN'].includes(k),
+              [
+                'journal',
+                'unknown',
+                'events',
+                'archive',
+                'rows',
+                'importedV1',
+                'previousCDN',
+                'past',
+              ].includes(k),
           ),
         )
         break
       case 'pause':
         paused = !!command.value
         await local.set({ paused })
+        if (paused) await stopAll()
         clearTimeout(timer)
         await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
         await connect()
@@ -158,6 +236,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     const {
       journal = {},
       previousCDN = {},
+      past = [],
       unknown = 0,
       events = [],
       archive = [],
@@ -165,14 +244,13 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       rows = [],
       ...blocks
     } = await local.get(null)
-    for (const [host, old] of Object.entries(previousCDN)) {
-      const row = (journal[host] ??= { network: 0, server: 0, slow: 0 })
-      for (const field of ['network', 'server', 'slow', 'buffering'])
-        row[field] = (row[field] ?? 0) + old[field]
-      row.lastAt = Math.max(row.lastAt ?? 0, old.lastAt)
-    }
+    combine(journal, previousCDN)
     return {
       paused,
+      assist,
+      version,
+      excluded,
+      past: past.map((r) => ({ ...r, total: r.network + r.server + r.slow + (r.buffering ?? 0) })),
       profile,
       connectionError,
       trackProfile,
@@ -272,6 +350,8 @@ async function connect() {
     port = null
     old?.disconnect()
     profile = ''
+    version = ''
+    excluded = []
     await session.remove('active')
     return
   }
@@ -284,14 +364,18 @@ async function connect() {
     if (port !== channel) return
     port = null
     profile = ''
+    version = ''
+    excluded = []
     connectionError = reason || 'Нет ответа от помощника'
-    session.set({live:connectionError})
+    session.set({ live: connectionError })
   })
   channel.onMessage.addListener((state) =>
     enqueue(async () => {
       if (port !== channel || paused || typeof state.profile !== 'string') return
       const { active } = await session.get('active')
       profile = state.profile.slice(0, 120)
+      version = typeof state.version === 'string' ? state.version.slice(0, 24) : ''
+      excluded = Array.isArray(state.excluded) ? state.excluded.filter((x) => edge.test(x)) : []
       if (!active || active.profile !== profile || active.generation !== state.generation)
         await marker(active?.profile === profile ? 'reconnect' : 'profile')
       await session.set({ active: { profile, generation: state.generation }, live: profile })

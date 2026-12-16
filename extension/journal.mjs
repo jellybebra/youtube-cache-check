@@ -35,6 +35,11 @@ export function classify(d) {
   }
   if (!['https:', 'http:'].includes(url.protocol)) return
   const host = url.hostname
+  let site
+  try {
+    const source = d.type === 'main_frame' ? url : new URL(d.initiator)
+    if (['https:', 'http:'].includes(source.protocol)) site = source.hostname
+  } catch {}
   let code
   if (d.error) {
     code = /^net::(ERR_[A-Z0-9_]+)$/.exec(d.error)?.[1]
@@ -44,10 +49,11 @@ export function classify(d) {
   else if (!(d.statusCode >= 200 && d.statusCode < 400)) return
   const media =
     d.type === 'xmlhttprequest' &&
-    ((/^\/videoplayback(?:\/|$)/.test(url.pathname) && /(^|\.)googlevideo\.com$/.test(host)) ||
+    ((/^\/videoplayback(?:\/|$)/.test(url.pathname) && /(^|\.)(?:googlevideo|c\.youtube)\.com$/.test(host)) ||
       (host === 'video.twimg.com' && /\.(m4s|mp4|ts|m3u8)$/i.test(url.pathname)))
   return {
     host,
+    site,
     time: d.timeStamp,
     kind: media ? 'Медиа' : (types.get(d.type) ?? 'Прочее'),
     code,
@@ -55,13 +61,14 @@ export function classify(d) {
   }
 }
 
-export function add(block, { host, time, kind, code }) {
+export function add(block, { host, site, time, kind, code }) {
   // Prefix keys so even single-label hostnames cannot shadow object properties.
   const row = (block['@' + host] ??= { total: 0, failed: 0, last: 0, types: {}, codes: {} })
   const pair = (row.types[kind] ??= [0, 0])
   pair[0]++
   row.total++
   if (code) {
+    if (site && time >= row.last) row.site = site
     row.failed++
     pair[1]++
     row.last = Math.max(row.last, time)
@@ -109,6 +116,7 @@ export function summarize(blocks, now, hours, filter = 'Все', domain = '') {
       row.failed += f
       if (!f) continue
       row.hosts.add(host)
+      if (data.site && data.last >= row.last) row.site = data.site
       row.last = Math.max(row.last, filter === 'Все' ? data.last : (data.lastByType?.[filter] ?? 0))
       for (const [code, count] of Object.entries(
         filter === 'Все' ? data.codes : (data.byType?.[filter] ?? {}),

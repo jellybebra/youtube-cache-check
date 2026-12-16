@@ -97,8 +97,8 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
   const webRequest = Object.fromEntries(names.map(name => [name, {
     addListener(fn, filter, extra) {
       assert.equal(extra, undefined)
-      if (filter.urls.length===1) {
-        assert.deepEqual(filter.urls, ['https://*.googlevideo.com/videoplayback*'])
+      if (filter.urls[0].includes('googlevideo')) {
+        assert.deepEqual(filter.urls, ['https://*.googlevideo.com/videoplayback*','https://*.c.youtube.com/videoplayback*'])
         events[name]=fn
       } else {
         assert.deepEqual(filter.urls,['https://*/*','http://*/*'])
@@ -108,7 +108,9 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
     }
   }]))
   globalThis.self={addEventListener(){}}
-  globalThis.chrome = { runtime, permissions:{async contains(){return false},onRemoved:{addListener(){}}},
+  globalThis.chrome = { runtime,
+    tabs:{onRemoved:{addListener(){}},onUpdated:{addListener(){}}},
+    declarativeNetRequest:{async getSessionRules(){return []}}, permissions:{async contains(){return false},onRemoved:{addListener(){}}},
     alarms:{async get(){return {}},onAlarm:{addListener(){}}}, storage: { session, local, onChanged: { addListener() {} } }, webRequest }
   await import('../extension/worker.mjs')
   const requests = Array.from({ length: 12 }, (_, i) => ({
@@ -132,7 +134,8 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
   events.onBeforeRequest(base)
   await runtime.sendMessage('list')
   assert.deepEqual(disk.journal, before.journal)
-  assert.doesNotMatch(JSON.stringify([data, disk]), /secret|youtube|videoplayback|https:/)
+  assert.doesNotMatch(JSON.stringify([data, disk]), /secret|videoplayback|https:/)
+  assert.doesNotMatch(JSON.stringify([data, disk.journal]), /youtube/)
   data = {}
   await import('../extension/worker.mjs?browserRestart')
   events.onCompleted({ ...base, statusCode: 500 })

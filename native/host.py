@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Read only the selected macOS profile name. Never pass full settings to Chrome."""
+"""Read profile label, app version and excluded YouTube cache names. Never pass full settings to Chrome."""
 import json
+import plistlib
+import re
 from pathlib import Path
 import select
 import struct
@@ -9,6 +11,21 @@ import sys
 
 SETTINGS = Path.home() / 'Library/Application Support/com.jellybebra.zapret-cudy/settings.json'
 ENGINE = '/Library/PrivilegedHelperTools/com.jellybebra.zapret-cudy/network/sing-box'
+
+
+def cache_rules(item):
+    names = set()
+    for entry in item.get('policy', {}).get('entries', []):
+        try:
+            rule = json.loads(entry.get('details', ''))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rule, dict) or rule.get('action') != 'reject' or rule.get('port') != 443:
+            continue
+        for host in rule.get('domain', []):
+            if isinstance(host, str) and re.fullmatch(r'rr?[0-9]+---sn-[a-z0-9-]+\.(googlevideo|c\.youtube)\.com', host):
+                names.add(host)
+    return sorted(names)[:512]
 
 
 def state():
@@ -31,7 +48,13 @@ def state():
         yt = modes.get(routes.get('youtube'), '—')
         x = modes.get(routes.get('twitter'), '—')
         name = f'Встроенный · YouTube и X — {yt}' if yt == x else f'Встроенный · YouTube — {yt}, X — {x}'
-    return {'profile': str(name)[:120], 'generation': pid}
+    result = {'profile': str(name)[:120], 'generation': pid, 'excluded': cache_rules(item)}
+    try:
+        with open('/Applications/V2DPI.app/Contents/Info.plist', 'rb') as stream:
+            result['version'] = plistlib.load(stream)['CFBundleShortVersionString']
+    except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
+        pass
+    return result
 
 
 def main():

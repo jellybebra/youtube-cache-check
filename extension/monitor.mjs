@@ -1,4 +1,4 @@
-const cdn = /^(?:[a-z0-9-]+\.)*googlevideo\.com$/
+const cdn = /^(?:(?:[a-z0-9-]+\.)*googlevideo|rr?\d+---sn-[a-z0-9-]+\.c\.youtube)\.com$/
 export const SLOW_MS = 3000
 const network = new Set([
   'ERR_TIMED_OUT', 'ERR_CONNECTION_TIMED_OUT', 'ERR_CONNECTION_RESET',
@@ -88,15 +88,21 @@ export function apply(state, event) {
   return episode
 }
 
-export function buffering(state, { tab, frame, document, start, time }) {
-  if (start < state.clearedAt) return
+export function candidatesFor(state, { tab, frame, document, start, time }) {
+  if (start < state.clearedAt) return []
   const candidates = [...state.evidence, ...state.pending].filter(item =>
     item.tab === tab && item.frame === frame &&
     (!document || !item.document || item.document === document) &&
     item.start <= time && (item.end == null || item.end >= start - (item.reason || !item.responded ? 1000 : 0)))
   // Prefer requests covering the onset of the stall over later retries.
   const atStart = candidates.filter(item => item.start <= start)
-  const relevant = atStart.length ? atStart : candidates
+  return atStart.length ? atStart : candidates
+}
+
+export function buffering(state, stall) {
+  const {start,time} = stall
+  if (start < state.clearedAt) return
+  const relevant = candidatesFor(state, stall)
   if (relevant.some(item => item.reason)) return
   const first = relevant.sort((a, b) => a.start - b.start)[0]
   if (!first) return { reason: 'unknown', time }

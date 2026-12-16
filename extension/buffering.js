@@ -24,7 +24,11 @@
       if (!waiting(video) || video.currentTime !== position) return observe(video)
       // Keep the entry until playback resumes so repeated events count once.
       if (chrome.runtime?.id) {
-        chrome.runtime.sendMessage({ type: 'buffering', start, time: Date.now() }).catch(() => {})
+        chrome.runtime.sendMessage({ type: 'buffering', start, time: Date.now() })
+          .then(offer => {
+            if (offer?.ticket) globalThis.journalPrompt?.(video, offer,
+              () => waits.get(video)?.timer === timer && video.currentTime === position && waiting(video))
+          }).catch(() => {})
       }
     }, 4000)
     waits.set(video, { position, timer })

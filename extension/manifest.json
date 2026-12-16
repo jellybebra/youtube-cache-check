@@ -2,17 +2,17 @@
   "manifest_version": 3,
   "name": "Журнал сети",
   "description": "Сбои и доля ошибок по доменам, график запросов и диагностика YouTube. Данные остаются в браузере.",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
-  "permissions": ["webRequest", "storage", "alarms"],
+  "permissions": ["webRequest", "storage", "alarms", "favicon", "declarativeNetRequestWithHostAccess"],
   "optional_permissions": ["nativeMessaging"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "host_permissions": ["https://*.youtube.com/*", "https://*.googlevideo.com/*"],
   "content_scripts": [
     {
       "matches": ["https://*.youtube.com/*"],
-      "js": ["buffering.js"],
+      "js": ["assist.js", "buffering.js"],
       "run_at": "document_start",
       "all_frames": true,
       "world": "ISOLATED"
