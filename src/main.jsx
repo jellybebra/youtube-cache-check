@@ -1,0 +1,656 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  Activity,
+  ArrowLeft,
+  ArrowUpRight,
+  ChevronDown,
+  Copy,
+  FileUp,
+  Pause,
+  Play,
+  Settings2,
+  Trash2,
+  Wifi,
+  Radio,
+  Inbox,
+  Search,
+  SquareArrowOutUpRight,
+} from 'lucide-react'
+import { Button } from './ui/button'
+import { Tabs, TabsList, TabsTrigger } from './ui/tabs'
+import { Switch } from './ui/switch'
+import { origins, summarize } from '../extension/journal.mjs'
+import './style.css'
+
+const wide = location.search === '?full'
+document.documentElement.classList.toggle('popup', !wide)
+const fmt = (n) => n.toLocaleString('ru-RU')
+const percent = (f, n) =>
+  n
+    ? (f && f / n < 0.0005 ? '<0,1' : ((100 * f) / n).toLocaleString('ru-RU', { maximumFractionDigits: 1 })) +
+      '%'
+    : '—'
+const plurals = new Intl.PluralRules('ru')
+const requests = (n) => ({ one: 'запрос', few: 'запроса', many: 'запросов' })[plurals.select(n)]
+const clock = (t) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+const day = (t) =>
+  new Date(t).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '')
+const stamp = (t) => (t ? day(t) + ' · ' + clock(t) : 'Время неизвестно')
+const names = {
+  profile: 'Профиль V2DPI',
+  reconnect: 'Перезапуск V2DPI',
+  online: 'Снова в сети',
+  offline: 'Сеть отключена',
+  ERR_NETWORK_CHANGED: 'Смена сети',
+  ERR_NETWORK_IO_SUSPENDED: 'Приостановка сети',
+  ERR_INTERNET_DISCONNECTED: 'Нет подключения',
+}
+const labels = { network: 'Сеть', server: 'HTTP 5xx', slow: 'Ответ ≥ 3 с', buffering: 'Буферизация' }
+const filters = [
+  'Все',
+  'Медиа',
+  'Картинки',
+  'API',
+  'Страницы',
+  'Фреймы',
+  'Скрипты',
+  'Стили',
+  'Шрифты',
+  'Прочее',
+]
+function Icon({ label, children, ...props }) {
+  return (
+    <Button variant="ghost" size="icon-sm" title={label} aria-label={label} {...props}>
+      {children}
+    </Button>
+  )
+}
+function Empty({ children }) {
+  return (
+    <div className="empty">
+      <Inbox size={20} />
+      {children}
+    </div>
+  )
+}
+
+function Chart({ stats, events, hours }) {
+  const { points, start, size } = stats
+  const [at, setAt] = useState(null)
+  const max = Math.max(...points.map((p) => p.failed), 1)
+  const x = (i) => (i * 400) / (points.length - 1)
+  const y = (i) => 89 - (points[i].failed * 80) / max
+  const line = points.reduce(
+    (s, p, i) =>
+      i
+        ? s +
+          ' C' +
+          (x(i - 1) + x(i)) / 2 +
+          ' ' +
+          y(i - 1) +
+          ' ' +
+          (x(i - 1) + x(i)) / 2 +
+          ' ' +
+          y(i) +
+          ' ' +
+          x(i) +
+          ' ' +
+          y(i)
+        : 'M0 ' + y(0),
+    '',
+  )
+  const current = points[at]
+  const label = (time) => (hours === 168 ? day(time) : clock(time))
+  const marks = new Map()
+  for (const e of events) {
+    const i = Math.floor((e.time - start) / size)
+    if (points[i]) marks.set(i, [...(marks.get(i) ?? []), e])
+  }
+  return (
+    <div
+      className="chart"
+      role="group"
+      aria-label="Сбои по времени"
+      tabIndex={0}
+      onPointerMove={(e) => {
+        const b = e.currentTarget.getBoundingClientRect()
+        setAt(
+          Math.min(
+            points.length - 1,
+            Math.max(0, Math.round(((e.clientX - b.left) / b.width) * (points.length - 1))),
+          ),
+        )
+      }}
+      onPointerLeave={() => setAt(null)}
+      onBlur={() => setAt(null)}
+      onKeyDown={(e) => {
+        if (['ArrowRight', 'ArrowLeft'].includes(e.key)) {
+          e.preventDefault()
+          setAt(Math.max(0, Math.min(points.length - 1, (at ?? 0) + (e.key === 'ArrowRight' ? 1 : -1))))
+        }
+      }}
+    >
+      <svg viewBox="0 0 400 98" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="fade" x1="0" x2="0" y1="0" y2="1">
+            <stop stopColor="currentColor" stopOpacity=".17" />
+            <stop offset="1" stopColor="currentColor" stopOpacity=".01" />
+          </linearGradient>
+        </defs>
+        {[9, 49, 89].map((v) => (
+          <path
+            key={v}
+            d={'M0 ' + v + 'H400'}
+            stroke="var(--border)"
+            strokeDasharray={v === 89 ? '' : '3 4'}
+          />
+        ))}
+        <path d={line + ' L400 90 H0 Z'} fill="url(#fade)" />
+        <path
+          d={line}
+          stroke={stats.total ? 'currentColor' : 'var(--border)'}
+          strokeWidth="2"
+          fill="none"
+          vectorEffect="non-scaling-stroke"
+        />
+        {[...marks.keys()].map((i) => (
+          <path key={i} d={'M' + x(i) + ' 6V89'} stroke="var(--chart-1)" strokeDasharray="3 3" />
+        ))}
+        {current && <path d={'M' + x(at) + ' 3V90'} stroke="currentColor" opacity=".45" />}
+      </svg>
+      {[...marks.keys()].map((i) => (
+        <i key={i} style={{ left: x(i) / 4 + '%', top: '91%' }} />
+      ))}
+      {current && (
+        <>
+          <i className="cursor" style={{ left: x(at) / 4 + '%', top: y(at) / 0.98 + '%' }} />
+          <div className={'tip ' + (at >= points.length / 2 ? 'left' : '')} style={{ left: x(at) / 4 + '%' }}>
+            <b>
+              {label(current.time)} · {fmt(current.failed)} сб.
+            </b>
+            <br />
+            {fmt(current.total)} {requests(current.total)} · {percent(current.failed, current.total)}
+            {marks
+              .get(at)
+              ?.slice(-2)
+              .map((e, i) => (
+                <div key={i}>
+                  {clock(e.time)} · {names[e.label]} {e.profile && '· ' + e.profile}
+                </div>
+              ))}
+          </div>
+        </>
+      )}
+      {!stats.total && !current && <span className="blank">Нет запросов за период</span>}
+      <div className="axis">
+        {[0, 1, 2, 3].map((i) => (
+          <span key={i}>{label(points[Math.round((i * (points.length - 1)) / 3)].time)}</span>
+        ))}
+      </div>
+    </div>
+  )
+}
+function Row({ name, amount, info, children, onClick }) {
+  const [expanded, toggle] = useState(false)
+  return (
+    <div className="entry">
+      <button
+        className="row"
+        aria-expanded={onClick ? undefined : expanded}
+        onClick={onClick ?? (() => toggle(!expanded))}
+      >
+        <span>{name}</span>
+        <small>{info}</small>
+        <b>{amount}</b>
+        {onClick ? (
+          <ArrowUpRight size={14} />
+        ) : (
+          <ChevronDown className={expanded ? 'rotate-180' : ''} size={14} />
+        )}
+      </button>
+      {expanded && <div className="details">{children}</div>}
+    </div>
+  )
+}
+function Codes({ codes }) {
+  return Object.entries(codes)
+    .sort((a, b) => b[1] - a[1])
+    .map(([code, n]) => (
+      <div key={code}>
+        <code>{code}</code> × {fmt(n)}
+      </div>
+    ))
+}
+function Dashboard({ data, run, notice }) {
+  const [tab, setTab] = useState('Обзор'),
+    [hours, setHours] = useState(24),
+    [kind, setKind] = useState('Все')
+  const [domain, setDomain] = useState(''),
+    [search, setSearch] = useState(''),
+    [confirm, setConfirm] = useState(false)
+  const file = useRef()
+  const [paste, setPaste] = useState(false),
+    [raw, setRaw] = useState('')
+  const stats = summarize(data.blocks, Date.now(), hours, kind, domain)
+  const events = data.events.filter((e) => e.time >= stats.start).reverse()
+  function go(t) {
+    setPaste(false)
+    setRaw('')
+    setTab(t)
+    setSearch('')
+    setDomain('')
+    setConfirm(false)
+  }
+  const match = (s) => s.toLowerCase().includes(search.trim().toLowerCase())
+  const overview = tab === 'Обзор',
+    cdn = tab === 'YouTube',
+    settings = tab === 'Настройки',
+    history = tab === 'Архив'
+  const rows = (overview ? stats.rows : cdn ? data.rows : data.archive).filter(
+    (r) => match(r.name ?? r.host) || (r.hosts && [...r.hosts].some(match)),
+  )
+  const hosts = rows.flatMap((r) => (r.host ? [r.host] : [...r.hosts]))
+  async function permission(which, value) {
+    const request = which === 'all' ? { origins } : { permissions: ['nativeMessaging'] }
+    try {
+      if (value && !(await chrome.permissions.request(request))) return notice('Разрешение не предоставлено')
+      if (!value) await chrome.permissions.remove(request)
+      await run(which === 'all' ? { type: 'list' } : { type: 'profile', value })
+    } catch {
+      notice('Не удалось изменить доступ')
+    }
+  }
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(hosts.join('\n'))
+      notice('Домены скопированы')
+    } catch {
+      notice('Не удалось скопировать')
+    }
+  }
+  return (
+    <>
+      <header>
+        <span className="brand">
+          <Activity size={18} />
+        </span>
+        <h1>Журнал сети</h1>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => run({ type: 'pause', value: !data.paused })}
+          title={data.paused ? 'Возобновить сбор' : 'Приостановить сбор'}
+        >
+          {data.paused ? <Play /> : <Pause />}
+          {data.paused ? 'Продолжить' : 'Пауза'}
+        </Button>
+        {!wide && (
+          <Icon
+            label="Открыть в новой вкладке"
+            onClick={() => chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?full') })}
+          >
+            <SquareArrowOutUpRight />
+          </Icon>
+        )}
+        <Icon label="Настройки" onClick={() => go(settings ? 'Обзор' : 'Настройки')}>
+          <Settings2 />
+        </Icon>
+      </header>
+      {settings ? (
+        <section className="settings">
+          <h2>
+            <Icon label="Назад" onClick={() => go('Обзор')}>
+              <ArrowLeft />
+            </Icon>
+            Настройки
+          </h2>
+          <label>
+            Все сайты
+            <Switch checked={data.all} onCheckedChange={(v) => permission('all', v)} />
+          </label>
+          <p>Без этого доступа журнал видит только YouTube и Google Video.</p>
+          <label>
+            Профиль V2DPI
+            <Switch checked={data.trackProfile} onCheckedChange={(v) => permission('profile', v)} />
+          </label>
+          <p>
+            {data.paused
+              ? 'Сбор приостановлен'
+              : data.profile ||
+                (data.trackProfile
+                  ? data.connectionError ? 'Нет связи с помощником V2DPI. ' + data.connectionError : 'Подключение к V2DPI…'
+                  : 'Для отметок о смене профиля нужен локальный помощник на Mac.')}
+          </p>
+          <div className="actions">
+            <Button size="sm" variant="outline" onClick={() => file.current.click()}>
+              <FileUp />
+              {data.archive.length ? 'Заменить архив' : 'Импорт журнала'}
+            </Button>
+            <input
+              hidden
+              ref={file}
+              type="file"
+              accept=".txt,text/plain"
+              onChange={async (e) => {
+                const f = e.target.files[0]
+                e.target.value = ''
+                if (!f) return
+                if (f.size > 400000) return notice('Слишком большой файл')
+                try {
+                  if (await run({ type: 'import', text: await f.text() })) go('Архив')
+                } catch {
+                  notice('Не удалось прочитать файл')
+                }
+              }}
+            />
+            <Button size="sm" variant="outline" onClick={() => setPaste(!paste)}>
+              Из текста
+            </Button>
+            {data.archive.length > 0 && (
+              <Button size="sm" variant="outline" onClick={() => go('Архив')}>
+                Архив
+              </Button>
+            )}
+          </div>
+          {paste ? (
+            <>
+              <textarea
+                aria-label="Текст старого журнала"
+                rows={4}
+                maxLength={200000}
+                placeholder="Вставьте строки старого журнала или YouTube CDN"
+                value={raw}
+                onChange={(e) => setRaw(e.target.value)}
+              />
+              <Button
+                size="sm"
+                disabled={!raw.trim()}
+                onClick={async () => {
+                  const yt = !raw.includes('ошибок открытия страницы')
+                  if (await run({ type: yt ? 'importCDN' : 'import', text: raw }))
+                    go(yt ? 'YouTube' : 'Архив')
+                }}
+              >
+                Загрузить сводку
+              </Button>
+            </>
+          ) : (
+            <p>Текстовая сводка старого журнала хранится отдельно от графика.</p>
+          )}
+          <footer>
+            {confirm ? (
+              <>
+                <span>Удалить всю историю, включая архив?</span>
+                <Button variant="outline" size="sm" onClick={() => setConfirm(false)}>
+                  Отмена
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={async () => {
+                    if (await run({ type: 'clear' })) go('Обзор')
+                  }}
+                >
+                  Удалить
+                </Button>
+              </>
+            ) : (
+              <Button variant="ghost" size="sm" onClick={() => setConfirm(true)}>
+                <Trash2 />
+                Очистить журнал
+              </Button>
+            )}
+          </footer>
+        </section>
+      ) : (
+        <>
+          {history ? (
+            <h2>
+              <Icon label="Назад" onClick={() => go('Настройки')}>
+                <ArrowLeft />
+              </Icon>
+              Архив · {fmt(rows.reduce((n, r) => n + r.count, 0))} сбоев
+            </h2>
+          ) : (
+            <Tabs value={tab} onValueChange={go}>
+              <TabsList className="w-full">
+                {['Обзор', 'YouTube', 'События'].map((t) => (
+                  <TabsTrigger key={t} value={t}>
+                    {t}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
+          )}
+          {data.paused ? (
+            <div className="strip">Сбор приостановлен</div>
+          ) : !data.all && overview ? (
+            <button className="strip" onClick={() => permission('all', true)}>
+              Только YouTube <b>Включить все сайты ↗</b>
+            </button>
+          ) : null}
+          {(overview || tab === 'События') && (
+            <>
+              <div className="top">
+                <h2>
+                  {domain ? (
+                    <>
+                      <Icon
+                        label="Все домены"
+                        onClick={() => {
+                          setSearch('')
+                          setDomain('')
+                        }}
+                      >
+                        <ArrowLeft />
+                      </Icon>
+                      {domain}
+                    </>
+                  ) : overview ? (
+                    'Сбои'
+                  ) : (
+                    'События'
+                  )}
+                </h2>
+                <div className="period">
+                  {[
+                    [6, '6 ч'],
+                    [24, '24 ч'],
+                    [168, '7 д'],
+                  ].map(([n, title]) => (
+                    <button key={n} aria-pressed={hours === n} onClick={() => setHours(n)}>
+                      {title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {overview ? (
+                <>
+                  <div className="metrics">
+                    <strong>{fmt(stats.failed)}</strong>
+                    <span>
+                      из {fmt(stats.total)} {plurals.select(stats.total) === 'one' ? 'запроса' : 'запросов'}
+                    </span>
+                    <b>{percent(stats.failed, stats.total)}</b>
+                  </div>
+                  <Chart stats={stats} events={events} hours={hours} key={hours} />
+                  {events.length > 0 && (
+                    <button className="eventLink" onClick={() => go('События')}>
+                      <i />
+                      {names[events[0].label]} · {clock(events[0].time)}
+                      <ArrowUpRight size={13} />
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="status">
+                    <Radio size={16} />
+                    {data.paused ? 'Сбор приостановлен' : data.profile || 'Профиль V2DPI неизвестен'}
+                  </div>
+                  {!events.length && <Empty>За этот период событий нет</Empty>}
+                  {events.map((e, i) => (
+                    <div className="event" key={i}>
+                      <Wifi size={16} />
+                      <div>
+                        <b>{names[e.label]}</b>
+                        {e.profile && <p>{e.profile}</p>}
+                      </div>
+                      <small>{stamp(e.time)}</small>
+                    </div>
+                  ))}
+                </>
+              )}
+            </>
+          )}
+          {cdn && (
+            <>
+              <div className="top">
+                <h2>Эпизоды CDN</h2>
+                <small>За всё время</small>
+              </div>
+              <div className="metrics">
+                <strong>{fmt(data.rows.reduce((n, r) => n + r.total, 0) + data.unknown)}</strong>
+                <span>{data.rows.length === 1 ? 'на 1 хосте' : 'на ' + data.rows.length + ' хостах'}</span>
+              </div>
+              {!!data.unknown && <p>Без известного хоста · {data.unknown}</p>}
+            </>
+          )}
+          {(cdn || overview || history) && (
+            <>
+              <div className="tools">
+                <div className="search">
+                  <Search size={14} />
+                  <input
+                    aria-label="Поиск домена"
+                    placeholder="Поиск домена"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </div>
+                {overview && (
+                  <select aria-label="Тип запроса" value={kind} onChange={(e) => setKind(e.target.value)}>
+                    {filters.map((k) => (
+                      <option key={k}>{k}</option>
+                    ))}
+                  </select>
+                )}
+                <Icon label="Копировать домены" onClick={copy} disabled={!hosts.length}>
+                  <Copy />
+                </Icon>
+              </div>
+              {!rows.length && (
+                <Empty>{search ? 'Совпадений нет' : cdn ? 'Эпизодов пока нет' : 'Сбоев пока нет'}</Empty>
+              )}
+              {rows.map((r) =>
+                overview ? (
+                  <Row
+                    key={tab + r.name}
+                    name={r.name}
+                    amount={fmt(r.failed)}
+                    info={percent(r.failed, r.total)}
+                    onClick={
+                      r.name === 'YouTube'
+                        ? () => {
+                            setDomain(r.name)
+                            setSearch('')
+                          }
+                        : undefined
+                    }
+                  >
+                    <p>
+                      {fmt(r.total)} {requests(r.total)} · {stamp(r.last)}
+                    </p>
+                    <p>
+                      {Object.entries(r.types)
+                        .map(([k, n]) => k + ' ' + fmt(n))
+                        .join(' · ')}
+                    </p>
+                    <Codes codes={r.codes} />
+                  </Row>
+                ) : (
+                  <Row
+                    key={tab + r.host}
+                    name={r.host}
+                    amount={fmt(r.count ?? r.total)}
+                    info={history ? r.days + ' дн.' : r.lastAt ? day(r.lastAt) : ''}
+                  >
+                    {history ? (
+                      <>
+                        <p>
+                          {r.last} · ошибок открытия страниц {r.pages}
+                        </p>
+                        <Codes codes={r.codes} />
+                      </>
+                    ) : (
+                      <>
+                        <p>{stamp(r.lastAt)}</p>
+                        {Object.entries(labels).map(([k, l]) =>
+                          r[k] ? (
+                            <div key={k}>
+                              {l} · {r[k]}
+                            </div>
+                          ) : null,
+                        )}
+                      </>
+                    )}
+                  </Row>
+                ),
+              )}
+            </>
+          )}
+        </>
+      )}
+    </>
+  )
+}
+function App() {
+  const [data, setData] = useState(null),
+    [message, setMessage] = useState('')
+  const timer = useRef(),
+    request = useRef(0)
+  function notice(text) {
+    setMessage(text)
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => setMessage(''), 3000)
+  }
+  async function run(cmd = { type: 'list' }) {
+    const n = ++request.current
+    try {
+      const next = await chrome.runtime.sendMessage(cmd)
+      if (!next) throw Error()
+      if (n === request.current) setData(next)
+      return true
+    } catch {
+      notice(cmd.type.startsWith('import') ? 'Не удалось разобрать сводку' : 'Ошибка чтения журнала')
+      return false
+    }
+  }
+  useEffect(() => {
+    let refresh
+    function changed(diff, area) {
+      if (area === 'local' || diff.live) {
+        refresh ??= setTimeout(() => {
+          refresh = null
+          run()
+        }, 550)
+      }
+    }
+    chrome.storage.onChanged.addListener(changed)
+    run()
+    const interval = setInterval(() => run(), 30000)
+    return () => {
+      clearTimeout(refresh)
+      clearInterval(interval)
+      chrome.storage.onChanged.removeListener(changed)
+    }
+  }, [])
+  return (
+    <main>
+      {data ? <Dashboard data={data} run={run} notice={notice} /> : <Empty>{message || 'Загрузка…'}</Empty>}
+      {message && data && <aside role="status">{message}</aside>}
+    </main>
+  )
+}
+createRoot(document.getElementById('root')).render(<App />)

@@ -71,7 +71,7 @@ test('mixed failures count once, slow 5xx stays a server failure', () => {
   assert.equal(state.pending.length, 128)
 })
 
-test('worker and popup entry points, concurrent writes, restart, copy and clear', async t => {
+test('worker, concurrent writes, restart, pause and clear', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10 })
   const events = {}
   let data = {}
@@ -82,25 +82,34 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
     async remove(key) { delete data[key] }
   }
   const local = {
+    async getBytesInUse(){return 0}, async setAccessLevel(){},
     async get() { return structuredClone(disk) },
     async set(value) { Object.assign(disk, structuredClone(value)) },
     async remove(keys) { for (const key of [keys].flat()) delete disk[key] }
   }
   let receive
   const runtime = {
-    id: 'test',
+    id: 'test', getURL: f=>'chrome-extension://test/'+f,
     onMessage: { addListener(fn) { receive = fn } },
-    sendMessage(cmd) { return new Promise(resolve => receive(cmd, { id: 'test' }, resolve)) }
+    sendMessage(cmd) { return new Promise(resolve => receive(typeof cmd==='string'?{type:cmd}:cmd, {id:'test',url:runtime.getURL('popup.html')}, resolve)) }
   }
   const names = ['onBeforeRequest', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred']
   const webRequest = Object.fromEntries(names.map(name => [name, {
     addListener(fn, filter, extra) {
       assert.equal(extra, undefined)
-      assert.deepEqual(filter.urls, ['https://*.googlevideo.com/videoplayback*'])
-      events[name] = fn
+      if (filter.urls.length===1) {
+        assert.deepEqual(filter.urls, ['https://*.googlevideo.com/videoplayback*'])
+        events[name]=fn
+      } else {
+        assert.deepEqual(filter.urls,['https://*/*','http://*/*'])
+        const cdn=events[name]
+        events[name]=d=>{cdn(d);fn(d)}
+      }
     }
   }]))
-  globalThis.chrome = { runtime, storage: { session, local, onChanged: { addListener() {} } }, webRequest }
+  globalThis.self={addEventListener(){}}
+  globalThis.chrome = { runtime, permissions:{async contains(){return false},onRemoved:{addListener(){}}},
+    alarms:{async get(){return {}},onAlarm:{addListener(){}}}, storage: { session, local, onChanged: { addListener() {} } }, webRequest }
   await import('../extension/worker.mjs')
   const requests = Array.from({ length: 12 }, (_, i) => ({
     ...base, requestId: String(i), tabId: i + 1,
@@ -122,46 +131,39 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
   }
   events.onBeforeRequest(base)
   await runtime.sendMessage('list')
-  assert.deepEqual(disk, before)
+  assert.deepEqual(disk.journal, before.journal)
   assert.doesNotMatch(JSON.stringify([data, disk]), /secret|youtube|videoplayback|https:/)
   data = {}
   await import('../extension/worker.mjs?browserRestart')
   events.onCompleted({ ...base, statusCode: 500 })
   assert.deepEqual((await runtime.sendMessage('list')).rows.map(r => r.network), [8, 4])
-  assert.deepEqual(disk, before)
+  assert.deepEqual(disk.journal, before.journal)
 
-  const nodes = {}
-  let copied
-  globalThis.document = {
-    querySelector(selector) { return nodes[selector] ??= this.createElement() },
-    createElement() { return {
-      children: [], append(...args) { this.children.push(...args) },
-      replaceChildren(...args) { this.children = args }
-    } }
-  }
-  Object.defineProperty(globalThis.navigator, 'clipboard', {
-    value: { async writeText(text) { copied = text } }, configurable: true
-  })
-  await import('../extension/popup.mjs')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(nodes.ul.children.length, 2)
-  await nodes['#copy'].onclick()
-  assert.equal(copied, host + '\n' + host.replace('rr1', 'rr2'))
+  assert.equal(disk.b0['@'+host].total,259)
+  assert.equal(disk.b0['@'+host].failed,9)
+  await runtime.sendMessage({type:'pause',value:true})
+  const frozen=structuredClone(disk)
+  events.onBeforeRequest(base)
+  events.onErrorOccurred({...base,error:'net::ERR_FAILED'})
+  await runtime.sendMessage('list')
+  assert.deepEqual(disk,frozen)
+  await runtime.sendMessage({type:'pause',value:false})
+  delete disk.paused
   events.onBeforeRequest(base)
   const hidden = { ...base, requestId: '42', url: base.url.replace('rr1', 'rr3') }
   events.onBeforeRequest(hidden)
   events.onCompleted({ ...hidden, statusCode: 500 })
-  await nodes['#clear'].onclick()
+  await runtime.sendMessage('clear')
   assert.deepEqual(disk, {})
   assert.deepEqual(data.monitor, { ...empty(), clearedAt: 10 })
-  assert.equal(nodes['#copy'].disabled, true)
-  assert.equal(nodes.ul.children.length, 0)
+
   events.onCompleted({ ...base, statusCode: 500 })
   await runtime.sendMessage('list')
+  await runtime.sendMessage('clear')
   assert.deepEqual(data.monitor.pending, [])
 
   await import('../extension/worker.mjs?afterClear')
-  assert.deepEqual(await runtime.sendMessage('list'), { rows: [], unknown: 0 })
+  assert.deepEqual((await runtime.sendMessage('list')).rows, [])
   assert.deepEqual(disk, {})
 
   data = { monitor: { pending: [{ id: '1', host, start: 10 }], recent: [
@@ -198,7 +200,7 @@ test('worker and popup entry points, concurrent writes, restart, copy and clear'
   assert.equal(snapshot.rows[0].total, 1)
   await runtime.sendMessage('clear')
   await report(1, 5)
-  assert.deepEqual(await runtime.sendMessage('list'), { rows: [], unknown: 0 })
+  assert.deepEqual((await runtime.sendMessage('list')).rows, [])
 })
 
 test('show first incident and sort by frequency, then latest time', () => {
