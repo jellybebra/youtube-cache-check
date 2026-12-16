@@ -66,3 +66,22 @@ test('ignore synthetic events, short waits, seeks, pauses, progress and removed 
   tick(4000)
   assert.deepEqual(messages, [])
 })
+
+test('a stuck seek gets help once after eight seconds and a new seek restarts the timer', t => {
+  const {video, emit, tick, messages} = player(t)
+  video.seeking = true
+  video.currentTime = 1116.818
+  video.readyState = 1
+  emit('seeking')
+  tick(7000)
+  assert.deepEqual(messages, [])
+  video.currentTime = 1096
+  emit('seeking')
+  tick(7999)
+  assert.deepEqual(messages, [])
+  tick(1)
+  emit('timeupdate')
+  tick(9000)
+  assert.equal(messages.length,1)
+  assert.equal(messages[0].time - messages[0].start,8000)
+})

@@ -115,7 +115,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     enqueue(() => !paused && assist && handle(command, sender, excluded)).then(reply, () => reply(false))
     return true
   }
-  if (command?.type === 'buffering') {
+  if (command?.type === 'buffering' || command?.type === 'hint') {
     const { start, time } = command
     const tab = sender.tab?.id
     if (!(tab >= 0) || !Number.isFinite(start) || !Number.isFinite(time) || time - start < 4000) return
@@ -129,7 +129,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         start,
         time,
       }
-      const episode = buffering(monitor, stall)
+      const episode = command.type === "buffering" && buffering(monitor, stall)
       if (episode) await save(monitor, [episode])
       if (assist) return offer(sender, pickEdge(monitor, stall, excluded))
     }).then(reply, () => reply(false))

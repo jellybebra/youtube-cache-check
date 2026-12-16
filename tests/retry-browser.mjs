@@ -26,7 +26,7 @@ try {
       const ms=new MediaSource(), v=document.querySelector('video')
       ms.onsourceopen=()=>{
         ms.duration=851
-        fetch('https://${host}/videoplayback?id=redacted').catch(()=>{})
+        if (!location.search.includes('unknown')) fetch('https://${host}/videoplayback?id=redacted').catch(()=>{})
         v.play().catch(()=>{})
       }
       v.src=URL.createObjectURL(ms)
@@ -73,6 +73,16 @@ try {
   await panel.getByText('Новых эпизодов нет').waitFor({ timeout: 3000 })
   await panel.getByRole('button', { name: /История 1/ }).click()
   await panel.getByText(host).waitFor()
+  // No usable host yet. A retry should still be available, with no network rule.
+  await other.goto(url + '&unknown=1&t=1116s', { waitUntil: 'domcontentloaded' })
+  await other.locator('body > div:not(#movie_player)').waitFor({ timeout: 9000 })
+  assert.deepEqual(await rules(), [])
+  const next = other.waitForEvent('domcontentloaded', { timeout: 5000 })
+  await other.keyboard.press('Tab')
+  await other.keyboard.press('Enter')
+  await next
+  assert.ok(other.url().includes('t=1116s'))
+  assert.deepEqual(await rules(), [])
   const saved = await panel.evaluate(() => chrome.storage.local.get(null))
   assert.doesNotMatch(JSON.stringify(saved), /redacted|XXXX|videoplayback/)
   console.log('Retry, tab isolation, rollback and history OK')

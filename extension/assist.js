@@ -7,18 +7,18 @@
     video?.isConnected &&
     !video.closest('.ad-showing') &&
     video.matches('#movie_player video') &&
-    Number.isFinite(video.duration) &&
-    video.duration > 0 &&
+    video.duration !== Infinity &&
     !document.querySelector('.ytp-live.ytp-live-badge, .ytp-live-broadcast')
   let close
   function prompt(video, offer, waiting) {
     close?.()
     const id = watch()
     const valid = () => watch() === id && id && normal(video) && waiting() && navigator.onLine
-    if (!offer?.ticket || !valid() || document.hidden) return
+    if (!valid() || document.hidden || !document.body || video.closest('.ytp-scrubbing')) return false
     const box = document.createElement('div')
     const root = box.attachShadow({ mode: 'closed' })
-    root.innerHTML = `<style>
+    const style = document.createElement('style')
+    style.textContent = `
       :host{position:fixed;inset:auto 16px 76px auto;z-index:2147483647}
       section{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid #ffffff30;
         border-radius:14px;background:#111;color:#fafafa;font:500 14px/1.45 system-ui;
@@ -32,16 +32,41 @@
         button:last-child{grid-row:1;grid-column:2}
       }
       button:focus-visible{outline:2px solid #999}
-    </style><section role="status"><div>Видео зависло<small></small></div>
-    <button>Пропустить сервер</button><button aria-label="Закрыть">×</button></section>`
-    const pos = Math.floor(video.currentTime)
+    `
+    const panel = document.createElement('section')
+    panel.setAttribute('role', 'status')
+    const label = document.createElement('div')
+    label.textContent = 'Видео зависло'
+    const hint = document.createElement('small')
+    label.append(hint)
+    const retry = document.createElement('button')
+    const dismiss = document.createElement('button')
+    dismiss.setAttribute('aria-label', 'Закрыть')
+    dismiss.textContent = '×'
+    panel.append(label, retry, dismiss)
+    root.append(style, panel)
+    const query = new URL(location.href).searchParams
+    const initial = query.get('t') || query.get('start') || ''
+    const pos = Math.floor(
+      video.currentTime || (video.readyState === 0 && /^\d+s?$/.test(initial) ? parseInt(initial, 10) : 0),
+    )
     const stamp = Math.floor(pos / 60) + ':' + String(pos % 60).padStart(2, '0')
-    root.querySelector('small').textContent = 'Перезагрузить с ' + stamp + ' · только здесь'
-    const [retry, dismiss] = root.querySelectorAll('button')
-    retry.title = 'Пропустить ' + offer.host + ' на время повтора'
+    let skip = !!offer.ticket
+    function render() {
+      hint.textContent = skip ? 'Перезагрузить с ' + stamp + ' · только здесь' : 'Сервер не выбран'
+      retry.textContent = skip ? 'Пропустить сервер' : 'Перезагрузить с ' + stamp
+      retry.title = skip
+        ? 'Пропустить ' + offer.host + ' на время повтора'
+        : 'Повторить без блокировки сервера'
+    }
+    render()
     const start = Date.now()
     const timer = setInterval(() => {
-      if (!valid() || Date.now() - start > 55000 || !chrome.runtime?.id) remove()
+      if (!valid() || !chrome.runtime?.id) return remove()
+      if (skip && Date.now() - start > 55000) {
+        skip = false
+        render()
+      }
     }, 500)
     function remove() {
       clearInterval(timer)
@@ -53,14 +78,17 @@
     retry.onclick = async (event) => {
       if (!event.isTrusted || !valid() || document.hidden) return remove()
       retry.disabled = true
-      const ok = await send({ type: 'retry', ticket: offer.ticket, position: pos })
+      const ok = !skip || (await send({ type: 'retry', ticket: offer.ticket, position: pos }))
       if (!ok) {
-        retry.textContent = 'Повтор недоступен'
+        retry.disabled = false
+        skip = false
+        render()
         return
       }
       if (!valid() || !box.isConnected || document.hidden) {
         remove()
-        return send({ type: 'cancelRetry' })
+        if (skip) await send({ type: 'cancelRetry' })
+        return
       }
       remove()
       const target = new URL(location.href)
@@ -71,6 +99,7 @@
       else location.replace(target.href)
     }
     ;(document.fullscreenElement || document.body).append(box)
+    return true
   }
   globalThis.journalPrompt = prompt
   const id = watch()

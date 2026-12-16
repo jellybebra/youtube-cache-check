@@ -61,7 +61,8 @@ export function wire(enqueue) {
 
 export async function offer(sender, host) {
   const tab = sender.tab.id
-  if (!host || sender.frameId !== 0 || !watch(sender.url) || (await lookup(tab))) return
+  if (sender.frameId !== 0 || !watch(sender.url)) return
+  if (!host || (await lookup(tab))) return {reloadOnly: true}
   const ticket = crypto.randomUUID()
   await session.set({ ['offer:' + tab]: { host, ticket, doc: sender.documentId, until: Date.now() + 60000 } })
   return { ticket, host }
