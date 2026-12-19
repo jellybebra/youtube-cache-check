@@ -1,3 +1,5 @@
+import { names, downloadReport } from './report.mjs'
+import Access from './Access'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -9,6 +11,7 @@ import {
   ArrowUpRight,
   ChevronDown,
   Copy,
+  Download,
   FileUp,
   Pause,
   Play,
@@ -41,15 +44,6 @@ const clock = (t) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', 
 const day = (t) =>
   new Date(t).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '')
 const stamp = (t) => (t ? day(t) + ' · ' + clock(t) : 'Время неизвестно')
-const names = {
-  profile: 'Профиль V2DPI',
-  reconnect: 'Перезапуск V2DPI',
-  online: 'Снова в сети',
-  offline: 'Сеть отключена',
-  ERR_NETWORK_CHANGED: 'Смена сети',
-  ERR_NETWORK_IO_SUSPENDED: 'Приостановка сети',
-  ERR_INTERNET_DISCONNECTED: 'Нет подключения',
-}
 const labels = { network: 'Сеть', server: 'HTTP 5xx', slow: 'Ответ ≥ 3 с', buffering: 'Буферизация' }
 const filters = [
   'Все',
@@ -223,6 +217,52 @@ function SiteIcon({ name, site }) {
     </div>
   )
 }
+function GeminiEvent({ event, notice }) {
+  const time = (t) => new Date(t).toLocaleTimeString('ru-RU')
+  const lines = event.requests.map((r) =>
+    [time(r.time), r.host, r.generate ? 'Генерация' : '', r.code].filter(Boolean).join(' · '),
+  )
+  async function copyEvent() {
+    try {
+      await navigator.clipboard.writeText(
+        [names[event.label], new Date(event.time).toLocaleString('ru-RU'), ...lines].join('\n'),
+      )
+      notice('Отчёт скопирован')
+    } catch {
+      notice('Не удалось скопировать')
+    }
+  }
+  return (
+    <details className="geminiEvent">
+      <summary>
+        <SiteIcon name="gemini.google.com" />
+        <b>{names[event.label]}</b>
+        <small>
+          {day(event.time)} · {time(event.time)}
+        </small>
+        <ChevronDown size={14} />
+      </summary>
+      <div className="geminiBody">
+        <div className="geminiHead">
+          <span>{lines.length ? 'Запросы за 20 с до сбоя' : 'Нет данных о запросах'}</span>
+          <Button size="sm" variant="outline" onClick={copyEvent}>
+            <Copy /> Отчёт
+          </Button>
+        </div>
+        {event.requests.map((r, i) => (
+          <div className="geminiRequest" key={i}>
+            <small>{time(r.time)}</small>
+            <span>
+              {r.host}
+              {r.generate && <small> · Генерация</small>}
+            </span>
+            <code>{r.code}</code>
+          </div>
+        ))}
+      </div>
+    </details>
+  )
+}
 function Row({ name, site, amount, info, children, onClick }) {
   const [expanded, toggle] = useState(false)
   return (
@@ -266,6 +306,20 @@ function Dashboard({ data, run, notice }) {
   const [paste, setPaste] = useState(false),
     [raw, setRaw] = useState('')
   const [section, setSection] = useState('Новые')
+  const [exporting, setExporting] = useState(false)
+  async function download() {
+    setExporting(true)
+    try {
+      // The list command flushes pending network and access counters before reading.
+      const snapshot = await chrome.runtime.sendMessage({ type: 'list' })
+      if (!snapshot) throw Error()
+      downloadReport(snapshot, chrome.runtime.getManifest().version)
+    } catch {
+      notice('Не удалось скачать отчёт')
+    } finally {
+      setExporting(false)
+    }
+  }
   const [checking, setChecking] = useState('')
   const groups = {
     Новые: data.rows.filter((r) => !data.excluded.includes(r.host)),
@@ -339,13 +393,24 @@ function Dashboard({ data, run, notice }) {
         </span>
         <h1>Журнал сети</h1>
         <Button
+          variant="outline"
+          size="sm"
+          title="Скачать сводный отчёт за 7 дней и статистику YouTube"
+          onClick={download}
+          disabled={exporting}
+        >
+          <Download /> Скачать .txt
+        </Button>
+        <Button
           variant="ghost"
           size="sm"
+          className="pauseToggle"
+          aria-label={data.paused ? 'Продолжить' : 'Пауза'}
           onClick={() => run({ type: 'pause', value: !data.paused })}
           title={data.paused ? 'Возобновить сбор' : 'Приостановить сбор'}
         >
           {data.paused ? <Play /> : <Pause />}
-          {data.paused ? 'Продолжить' : 'Пауза'}
+          <span>{data.paused ? 'Продолжить' : 'Пауза'}</span>
         </Button>
         {!wide && (
           <Icon
@@ -487,7 +552,7 @@ function Dashboard({ data, run, notice }) {
           ) : (
             <Tabs value={tab} onValueChange={go}>
               <TabsList className="w-full">
-                {['Обзор', 'YouTube', 'События'].map((t) => (
+                {['Обзор', 'Доступ', 'YouTube', 'События'].map((t) => (
                   <TabsTrigger key={t} value={t}>
                     {t}
                   </TabsTrigger>
@@ -497,12 +562,12 @@ function Dashboard({ data, run, notice }) {
           )}
           {data.paused ? (
             <div className="strip">Сбор приостановлен</div>
-          ) : !data.all && overview ? (
+          ) : !data.all && (overview || tab === 'Доступ') ? (
             <button className="strip" onClick={() => permission('all', true)}>
               Только YouTube <b>Включить все сайты ↗</b>
             </button>
           ) : null}
-          {(overview || tab === 'События') && (
+          {(overview || tab === 'События' || tab === 'Доступ') && (
             <>
               <div className="top">
                 <h2>
@@ -520,7 +585,9 @@ function Dashboard({ data, run, notice }) {
                       {domain}
                     </>
                   ) : overview ? (
-                    'Сбои'
+                    'Сетевые сбои'
+                  ) : tab === 'Доступ' ? (
+                    'Отказы в доступе'
                   ) : (
                     'События'
                   )}
@@ -537,7 +604,14 @@ function Dashboard({ data, run, notice }) {
                   ))}
                 </div>
               </div>
-              {overview ? (
+              {tab === 'Доступ' ? (
+                <Access
+                  data={data}
+                  start={Date.now() - hours * 3600000}
+                  notice={notice}
+                  SiteIcon={SiteIcon}
+                />
+              ) : overview ? (
                 <>
                   <div className="metrics">
                     <strong>{fmt(stats.failed)}</strong>
@@ -562,16 +636,20 @@ function Dashboard({ data, run, notice }) {
                     {data.paused ? 'Сбор приостановлен' : data.profile || 'Профиль V2DPI неизвестен'}
                   </div>
                   {!events.length && <Empty>За этот период событий нет</Empty>}
-                  {events.map((e, i) => (
-                    <div className="event" key={i}>
-                      <Wifi size={16} />
-                      <div>
-                        <b>{names[e.label]}</b>
-                        {e.profile && <p>{e.profile}</p>}
+                  {events.map((e, i) =>
+                    e.requests ? (
+                      <GeminiEvent key={e.time} event={e} notice={notice} />
+                    ) : (
+                      <div className="event" key={i}>
+                        <Wifi size={16} />
+                        <div>
+                          <b>{names[e.label]}</b>
+                          {e.profile && <p>{e.profile}</p>}
+                        </div>
+                        <small>{stamp(e.time)}</small>
                       </div>
-                      <small>{stamp(e.time)}</small>
-                    </div>
-                  ))}
+                    ),
+                  )}
                 </>
               )}
             </>
@@ -648,7 +726,9 @@ function Dashboard({ data, run, notice }) {
                       ? section === 'Новые'
                         ? 'Новых эпизодов нет'
                         : 'Здесь пока пусто'
-                      : 'Сбоев пока нет'}
+                      : events.some((e) => e.requests)
+                        ? 'Сетевых сбоев за период нет'
+                        : 'Сбоев пока нет'}
                 </Empty>
               )}
               {rows.map((r) =>

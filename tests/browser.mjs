@@ -1,6 +1,6 @@
 // Run after npm run build with Playwright Chromium installed.
 import { chromium } from 'playwright'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import assert from 'node:assert/strict'
@@ -24,7 +24,16 @@ try {
   await page.goto(url)
   const click = (name) => page.getByRole('button', { name, exact: true }).click()
   const tab = (name) => page.getByRole('tab', { name }).click()
+  async function download() {
+    const [file] = await Promise.all([page.waitForEvent('download'), click('Скачать .txt')])
+    assert.match(file.suggestedFilename(), /^Network-Journal-[0-9TZ-]+\.txt$/)
+    const text = await readFile(await file.path(), 'utf8')
+    assert.ok(text.startsWith('\uFEFFЖурнал сети '))
+    assert.doesNotMatch(text, /private|secret|videoplayback|https?:\/\//)
+    return text
+  }
   await page.getByText('Сбоев пока нет').waitFor()
+  assert.match(await download(), /Сетевые сбои · 0 из 0/)
   const site = await context.newPage()
   await context.route('https://www.youtube.com/**', (r) =>
     r.fulfill({ contentType: 'text/html', body: '<main>test</main>' }),
@@ -49,18 +58,19 @@ try {
   await tab('События')
   await page.getByText('За этот период событий нет').waitFor()
   await click('Пауза')
-  await page.getByText('Продолжить').waitFor()
+  await page.getByRole('button', { name: 'Продолжить' }).waitFor()
+  const paused = await download()
+  assert.match(paused, /Сбор на паузе/)
+  assert.match(paused, /rr1.googlevideo.com · 1\/1 · HTTP_503/)
   await click('Продолжить')
   await click('Настройки')
-  await page
-    .locator('input[type=file]')
-    .setInputFiles({
-      name: 'old.txt',
-      mimeType: 'text/plain',
-      buffer: Buffer.from(
-        'example.com · 1 сб.\n1 дн. · 0 ошибок открытия страницы · 14.12.2026, 12:32:42 · ERR_TIMED_OUT ×1',
-      ),
-    })
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'old.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(
+      'example.com · 1 сб.\n1 дн. · 0 ошибок открытия страницы · 14.12.2026, 12:32:42 · ERR_TIMED_OUT ×1',
+    ),
+  })
   await page.getByText('example.com').waitFor()
   await click('Назад')
   await click('Очистить журнал')
@@ -73,10 +83,13 @@ try {
   await page.goto(url + '?full')
   await page.locator('.row').first().waitFor()
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await page.getByPlaceholder('Поиск домена').fill('no-match.invalid')
+  assert.match(await download(), /rr1.googlevideo.com/)
   await click('Настройки')
   await click('Очистить журнал')
   await click('Удалить')
   await page.getByText('Сбоев пока нет').waitFor()
+  assert.match(await download(), /Сетевые сбои · 0 из 0/)
   assert.deepEqual(errors, [])
   console.log('Chrome MV3 OK')
 } finally {

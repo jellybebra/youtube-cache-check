@@ -1,3 +1,5 @@
+import { wireAccess, loadAccess, flushAccess, updateAccess, clearAccess } from './access-worker.mjs'
+import { geminiUrls, nearby, sampleGoogle, validNotice } from './gemini.mjs'
 import { pickEdge, edge, combine, probe } from './recovery.mjs'
 import { wire, handle, offer, stopAll, recover } from './attempts.mjs'
 import { add, bucket, classify, origins, parseArchive, parseCDN, WEEK } from './journal.mjs'
@@ -18,6 +20,7 @@ let profile = '',
   excluded = [],
   assist = true
 wire(enqueue)
+wireAccess(enqueue)
 enqueue(async () => {
   const prefs = await local.get(['paused', 'assist'])
   paused = !!prefs.paused
@@ -26,6 +29,7 @@ enqueue(async () => {
   else await recover()
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   await prune()
+  await loadAccess()
   await connect()
 })
 
@@ -109,8 +113,65 @@ for (const [name, stage] of Object.entries({
   }, filter)
 }
 
+// Read no request bodies or headers. Status is available before a stream closes.
+let googleSamples = []
+let googleEnabled = false
+let googleTimer
+function resetGoogle() {
+  clearTimeout(googleTimer)
+  googleSamples = []
+}
+async function googlePermission() {
+  googleEnabled = await chrome.permissions.contains({ origins })
+  if (!googleEnabled) resetGoogle()
+  await updateAccess(!paused && googleEnabled)
+}
+enqueue(googlePermission)
+chrome.permissions.onAdded.addListener(() => enqueue(googlePermission))
+chrome.permissions.onRemoved.addListener(() => enqueue(googlePermission))
+function googleStatus(d) {
+  const item = sampleGoogle(d)
+  if (!item) return
+  enqueue(async () => {
+    if (paused || !googleEnabled) return
+    googleSamples = googleSamples.filter((s) => s.time >= item.time - 20000).slice(-127)
+    googleSamples.push(item)
+    clearTimeout(googleTimer)
+    googleTimer = setTimeout(resetGoogle, 21000)
+    if (item.generate && /^(HTTP [45]|ERR_)/.test(item.code) && item.code !== 'ERR_ABORTED')
+      await googleEvent('geminiTransport', { tab: { id: item.tab }, documentId: item.doc })
+  })
+}
+for (const name of ['onHeadersReceived', 'onErrorOccurred'])
+  chrome.webRequest[name].addListener(googleStatus, { urls: geminiUrls, types: ['xmlhttprequest'] })
+
+let previousNotice
+async function googleEvent(label, sender) {
+  if (paused || !googleEnabled) return
+  const time = Date.now()
+  const { events = [] } = await local.get('events')
+  const last = events.at(-1)
+  const merge =
+    previousNotice?.doc === sender.documentId && last?.time === previousNotice.time && time - last.time < 2500
+  if (merge && (label === 'geminiTransport' || last.label === 'geminiRegion')) label = last.label
+  const entry = { time, label, requests: nearby(googleSamples, sender, time) }
+  if (merge) events.pop()
+  events.push(entry)
+  previousNotice = { doc: sender.documentId, time }
+  await local.set({ events: events.slice(-500) })
+}
+
 chrome.runtime.onMessage.addListener((command, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return
+  if (command?.type === 'gemini') {
+    if (!validNotice(sender, command.kind)) return
+    enqueue(() => googleEvent(command.kind, sender)).then(
+      () => reply(true),
+      () => reply(false),
+    )
+    return true
+  }
+  if (command?.type === 'access') return
   if (sender.tab && ['retry', 'resume', 'verdict', 'cancelRetry'].includes(command?.type)) {
     enqueue(() => !paused && assist && handle(command, sender, excluded)).then(reply, () => reply(false))
     return true
@@ -129,7 +190,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         start,
         time,
       }
-      const episode = command.type === "buffering" && buffering(monitor, stall)
+      const episode = command.type === 'buffering' && buffering(monitor, stall)
       if (episode) await save(monitor, [episode])
       if (assist) return offer(sender, pickEdge(monitor, stall, excluded))
     }).then(reply, () => reply(false))
@@ -161,6 +222,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
   }
   enqueue(async () => {
     await flush()
+    await flushAccess()
     switch (command?.type) {
       case 'assist':
         assist = !!command.value
@@ -189,6 +251,8 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         break
       }
       case 'clear':
+        clearAccess()
+        resetGoogle()
         await stopAll()
         clearTimeout(timer)
         await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
@@ -200,6 +264,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
                 'journal',
                 'unknown',
                 'events',
+                'access',
                 'archive',
                 'rows',
                 'importedV1',
@@ -210,8 +275,10 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         )
         break
       case 'pause':
+        resetGoogle()
         paused = !!command.value
         await local.set({ paused })
+        await updateAccess(!paused && googleEnabled, true)
         if (paused) await stopAll()
         clearTimeout(timer)
         await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
@@ -239,6 +306,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       past = [],
       unknown = 0,
       events = [],
+      access = [],
       archive = [],
       trackProfile = false,
       rows = [],
@@ -255,6 +323,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       connectionError,
       trackProfile,
       events,
+      access,
       archive: archive.length ? archive : legacyRows(rows),
       blocks: Object.fromEntries(Object.entries(blocks).filter(([k]) => /^b\d+$/.test(k))),
       rows: suspects(journal),
@@ -386,6 +455,8 @@ chrome.alarms.onAlarm.addListener(({ name }) => {
   if (name === 'maintenance')
     enqueue(async () => {
       await prune()
+      await flushAccess()
+      await loadAccess()
       await connect()
     })
 })

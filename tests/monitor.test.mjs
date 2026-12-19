@@ -93,24 +93,29 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
     onMessage: { addListener(fn) { receive = fn } },
     sendMessage(cmd) { return new Promise(resolve => receive(typeof cmd==='string'?{type:cmd}:cmd, {id:'test',url:runtime.getURL('popup.html')}, resolve)) }
   }
-  const names = ['onBeforeRequest', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred']
+  const names = ['onHeadersReceived', 'onBeforeRequest', 'onResponseStarted', 'onBeforeRedirect', 'onCompleted', 'onErrorOccurred']
   const webRequest = Object.fromEntries(names.map(name => [name, {
     addListener(fn, filter, extra) {
       assert.equal(extra, undefined)
+      if (filter.urls[0].includes('gemini.google.com')) {
+        assert.deepEqual(filter.types,['xmlhttprequest'])
+        return
+      }
       if (filter.urls[0].includes('googlevideo')) {
         assert.deepEqual(filter.urls, ['https://*.googlevideo.com/videoplayback*','https://*.c.youtube.com/videoplayback*'])
         events[name]=fn
       } else {
         assert.deepEqual(filter.urls,['https://*/*','http://*/*'])
+        if (name==='onHeadersReceived') return
         const cdn=events[name]
         events[name]=d=>{cdn(d);fn(d)}
       }
     }
   }]))
   globalThis.self={addEventListener(){}}
-  globalThis.chrome = { runtime,
+  globalThis.chrome = { runtime, scripting:{async getRegisteredContentScripts(){return []}},
     tabs:{onRemoved:{addListener(){}},onUpdated:{addListener(){}}},
-    declarativeNetRequest:{async getSessionRules(){return []}}, permissions:{async contains(){return false},onRemoved:{addListener(){}}},
+    declarativeNetRequest:{async getSessionRules(){return []}}, permissions:{async contains(){return false},onAdded:{addListener(){}},onRemoved:{addListener(){}}},
     alarms:{async get(){return {}},onAlarm:{addListener(){}}}, storage: { session, local, onChanged: { addListener() {} } }, webRequest }
   await import('../extension/worker.mjs')
   const requests = Array.from({ length: 12 }, (_, i) => ({

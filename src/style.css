@@ -1,6 +1,7 @@
 @import 'tailwindcss' source(none);
 @source "./ui";
 @source "./main.jsx";
+@source "./Access.jsx";
 @import '@fontsource-variable/inter';
 @theme inline {
   --color-background: var(--background);
@@ -477,5 +478,154 @@ textarea {
   }
   .details {
     padding-left: 5px;
+  }
+}
+.geminiEvent {
+  border-top: 1px solid var(--border);
+}
+.geminiEvent summary,
+.geminiHead,
+.geminiRequest {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.geminiEvent summary {
+  list-style: none;
+  padding: 12px 0;
+  cursor: pointer;
+}
+.geminiEvent summary::-webkit-details-marker {
+  display: none;
+}
+.geminiEvent summary b {
+  font-weight: 550;
+  flex: 1;
+}
+.geminiEvent summary > svg {
+  color: var(--muted-foreground);
+}
+.geminiEvent[open] summary > svg {
+  transform: rotate(180deg);
+}
+.geminiBody {
+  padding: 0 0 12px;
+}
+.geminiHead {
+  justify-content: space-between;
+  margin-bottom: 5px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.geminiRequest {
+  padding: 5px 0;
+  font-size: 12px;
+}
+.geminiRequest span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.geminiRequest code {
+  max-width: 35%;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.accessGroup {
+  border-top: 1px solid var(--border);
+}
+.accessGroup summary,
+.accessItem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 4px;
+  list-style: none;
+}
+.accessGroup summary {
+  cursor: pointer;
+}
+.accessGroup summary::-webkit-details-marker {
+  display: none;
+}
+.accessGroup summary:hover {
+  background: var(--muted);
+}
+.accessGroup summary span,
+.accessItem div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.accessGroup summary span,
+.accessItem b {
+  font-weight: 550;
+}
+.accessGroup summary small {
+  display: block;
+  font-weight: 400;
+  margin-top: 1px;
+}
+.accessGroup summary > svg {
+  color: var(--muted-foreground);
+}
+.accessGroup[open] summary > svg {
+  transform: rotate(180deg);
+}
+.accessRows {
+  margin: 0 4px 10px 35px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
+}
+.accessItem {
+  font-size: 12px;
+  padding: 5px 0;
+}
+.accessItem code,
+.accessItem > small {
+  white-space: nowrap;
+}
+.accessTools select {
+  width: 105px;
+}
+@media (max-width: 390px) {
+  [data-slot='tabs-trigger'] {
+    font-size: 12px;
+    padding-inline: 4px;
+  }
+  .accessTools select {
+    padding-inline: 6px;
+    width: 86px;
+  }
+  .accessRows {
+    margin-left: 10px;
+  }
+  .accessItem {
+    gap: 6px;
+  }
+}
+
+.accessItem div small {
+  display: block;
+}
+.accessItem div b {
+  display: block;
+  margin-bottom: 2px;
+}
+
+@media (max-width: 480px) {
+  header .pauseToggle {
+    width: 32px;
+    padding: 0;
+  }
+  header .pauseToggle span {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  header .brand {
+    display: none;
+  }
+  header h1 {
+    margin-left: 0;
   }
 }
