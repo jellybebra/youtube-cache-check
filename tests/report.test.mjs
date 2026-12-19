@@ -77,3 +77,12 @@ test('current exclusions, past incidents, checks and retry results stay distinct
   assert.match(text, /История YouTube —\r\nrr3.*в истории с/)
   assert.doesNotMatch(text, /PRIVATE|old.example|undefined|null/)
 })
+
+test('exports older worker snapshots during an unpacked extension upgrade', () => {
+  const d = data()
+  delete d.access
+  d.rows = [{ host: target, slow: 1 }]
+  const text = buildReport(d, '2.4.1', now)
+  assert.match(text, /Сбор отказов недоступен/)
+  assert.match(text, /rr1---sn-test.googlevideo.com · ответ ≥ 3 с ×1/)
+})

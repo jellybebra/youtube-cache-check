@@ -2,7 +2,6 @@ import React, { useState } from 'react'
 import { ChevronDown, Copy, Search, ShieldCheck } from 'lucide-react'
 import { Button } from './ui/button'
 import { accessGroups, reasons } from '../extension/access.mjs'
-
 import { accessRows, accessLines, scopeName } from './report.mjs'
 const stamp = (t) =>
   new Date(t)
@@ -25,6 +24,13 @@ const label = (r) =>
 export default function Access({ data, start, notice, SiteIcon }) {
   const [scope, setScope] = useState('all')
   const [query, setQuery] = useState('')
+  if (!data.access) {
+    return (
+      <div className="empty text-center">
+        Чтобы включить сбор отказов, откройте chrome://extensions и обновите «Журнал сети» кнопкой ↻.
+      </div>
+    )
+  }
   const groups = accessGroups(accessRows(data), start, scope, query.trim().toLowerCase())
   async function report() {
     const lines = accessLines(groups)

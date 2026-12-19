@@ -18,7 +18,8 @@ export const names = {
 export const scopeName = { page: 'Страница', request: 'Запрос' }
 
 export function accessRows(data) {
-  const rows = [...data.access]
+  // Chrome may still be serving an older worker after an unpacked update.
+  const rows = [...(data.access ?? [])]
   for (const event of data.events) {
     if (event.label !== 'geminiRegion') continue
     if (
@@ -129,6 +130,7 @@ export function buildReport(data, version, now = Date.now()) {
   }
   section('Домены · сбои/запросы · коды · типы · последний сбой', stats.rows.map(incident))
   section('YouTube · по доменам, уже учтено в сводке', youtube.rows.map(incident))
+  if (!data.access) lines.push('', 'Сбор отказов недоступен. Перезагрузите расширение в Chrome.')
   for (const [scope, title] of [
     ['page', 'страницы'],
     ['request', 'отдельные запросы'],
