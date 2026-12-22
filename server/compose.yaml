@@ -18,6 +18,7 @@ services:
       traefik.http.routers.netlog.rule: "Host(`${NETLOG_HOST:?}`) && (Path(`/netlog`) || Path(`/netlog/`) || Path(`/api/netlog/v1`) || PathPrefix(`/api/netlog/v1/`))"
       traefik.http.routers.netlog.entrypoints: "${TRAEFIK_ENTRYPOINT:-websecure}"
       traefik.http.routers.netlog.tls: "true"
+      traefik.http.routers.netlog.tls.certresolver: "${TRAEFIK_CERT_RESOLVER:-letsencrypt}"
       traefik.http.services.netlog.loadbalancer.server.port: "8080"
 networks:
   proxy:
