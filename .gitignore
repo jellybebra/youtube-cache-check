@@ -4,3 +4,7 @@ node_modules/
 *.pem
 *.crx
 extension/ui/
+extension/netlog.local.json
+.env
+server/netlog
+server/*.db*

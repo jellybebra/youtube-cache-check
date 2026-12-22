@@ -7,7 +7,10 @@ let enabled = false,
   rows = [],
   timer
 const id = 'journal-access'
-export function wireAccess(enqueue) {
+let uploader
+let diagnostics = []
+export function wireAccess(enqueue, sync) {
+  uploader = sync
   function record(row, replace) {
     if (replace) {
       const old = rows.findLast(
@@ -20,10 +23,12 @@ export function wireAccess(enqueue) {
           Math.floor(r.time / 900000) === Math.floor(replace.time / 900000),
       )
       if (old) {
+        diagnostics.push(sync.access(old, -1))
         if (old.count > 1) old.count--
         else rows.splice(rows.indexOf(old), 1)
       }
     }
+    diagnostics.push(sync.access(row, 1))
     rows.push(row)
     dirty = true
     timer ??= setTimeout(() => enqueue(flushAccess), 400)
@@ -80,9 +85,11 @@ export async function flushAccess() {
   rows = aggregateAccess(rows, Date.now())
   await chrome.storage.local.set({ access: rows })
   dirty = false
+  await uploader.append(diagnostics.splice(0))
 }
 export function clearAccess() {
   rows = []
+  diagnostics = []
   pages.clear()
   dirty = false
   clearTimeout(timer)

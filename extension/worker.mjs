@@ -1,3 +1,4 @@
+import { createSync } from './sync.mjs'
 import { wireAccess, loadAccess, flushAccess, updateAccess, clearAccess } from './access-worker.mjs'
 import { geminiUrls, nearby, sampleGoogle, validNotice } from './gemini.mjs'
 import { pickEdge, edge, combine, probe } from './recovery.mjs'
@@ -20,7 +21,8 @@ let profile = '',
   excluded = [],
   assist = true
 wire(enqueue)
-wireAccess(enqueue)
+const sync = createSync(local)
+wireAccess(enqueue, sync)
 enqueue(async () => {
   const prefs = await local.get(['paused', 'assist'])
   paused = !!prefs.paused
@@ -28,6 +30,7 @@ enqueue(async () => {
   if (paused || !assist) await stopAll()
   else await recover()
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  await sync.init()
   await prune()
   await loadAccess()
   await connect()
@@ -77,6 +80,12 @@ async function save(monitor, episodes) {
     }
   }
   await local.set({ journal, unknown: missing })
+  await sync.append(
+    episodes.flatMap((e) => [
+      e.previous && sync.row('youtube', e.previous, e.host, e.time, -1),
+      sync.row('youtube', e.reason, e.host, e.time),
+    ]),
+  )
 }
 
 async function checkPending() {
@@ -158,6 +167,7 @@ async function googleEvent(label, sender) {
   if (merge) events.pop()
   events.push(entry)
   previousNotice = { doc: sender.documentId, time }
+  if (!merge || last.label !== label) await sync.append([sync.row('event', label, null, time)])
   await local.set({ events: events.slice(-500) })
 }
 
@@ -251,6 +261,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         break
       }
       case 'clear':
+        await sync.clear()
         clearAccess()
         resetGoogle()
         await stopAll()
@@ -277,6 +288,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       case 'pause':
         resetGoogle()
         paused = !!command.value
+        if (paused) sync.stop()
         await local.set({ paused })
         await updateAccess(!paused && googleEnabled, true)
         if (paused) await stopAll()
@@ -310,6 +322,8 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       archive = [],
       trackProfile = false,
       rows = [],
+      netlogLast,
+      netlogFailed,
       ...blocks
     } = await local.get(null)
     combine(journal, previousCDN)
@@ -321,6 +335,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       past: past.map((r) => ({ ...r, total: r.network + r.server + r.slow + (r.buffering ?? 0) })),
       profile,
       connectionError,
+      netlog: sync.source && { source: sync.source, last: netlogLast, failed: netlogFailed },
       trackProfile,
       events,
       access,
@@ -385,12 +400,14 @@ async function flush() {
     if (oldest.length) await local.remove(oldest)
   }
   await local.set(blocks)
+  await sync.append(batch.map((e) => e.diagnostic))
 }
 function capture(d) {
   const event = classify(d)
   if (!event) return
   enqueue(async () => {
     if (paused) return
+    event.diagnostic = sync.row('network', event.code || 'ok', event.host, event.time)
     pending.push(event)
     flushTimer ??= setTimeout(() => enqueue(flush), 500)
     if (event.change) await marker(event.code)
@@ -406,6 +423,7 @@ async function marker(label) {
   if (events.slice(-8).some((e) => e.label === label && e.profile === profile && time - e.time < 10000))
     return
   events.push({ time, label, profile })
+  await sync.append([sync.row('event', label, null, time)])
   await local.set({ events: events.slice(-500) })
 }
 for (const event of ['offline', 'online']) self.addEventListener(event, () => enqueue(() => marker(event)))
@@ -418,6 +436,7 @@ async function connect() {
     const old = port
     port = null
     old?.disconnect()
+    sync.profile()
     profile = ''
     version = ''
     excluded = []
@@ -432,6 +451,7 @@ async function connect() {
     const reason = chrome.runtime.lastError?.message
     if (port !== channel) return
     port = null
+    sync.profile()
     profile = ''
     version = ''
     excluded = []
@@ -442,6 +462,7 @@ async function connect() {
     enqueue(async () => {
       if (port !== channel || paused || typeof state.profile !== 'string') return
       const { active } = await session.get('active')
+      sync.profile(state)
       profile = state.profile.slice(0, 120)
       version = typeof state.version === 'string' ? state.version.slice(0, 24) : ''
       excluded = Array.isArray(state.excluded) ? state.excluded.filter((x) => edge.test(x)) : []
@@ -452,6 +473,15 @@ async function connect() {
   )
 }
 chrome.alarms.onAlarm.addListener(({ name }) => {
+  if (name === 'netlog')
+    enqueue(async () => {
+      if (paused || !sync.source) return
+      await flush()
+      await flushAccess()
+      await sync.seal()
+      // Never hold the journal writer while waiting for the server.
+      void sync.send().catch(() => console.warn('Ошибка очереди синхронизации'))
+    })
   if (name === 'maintenance')
     enqueue(async () => {
       await prune()

@@ -459,6 +459,22 @@ function Dashboard({ data, run, notice }) {
                     : 'Подключение к V2DPI…'
                   : 'Для отметок о смене профиля нужен локальный помощник на Mac.')}
           </p>
+          {data.netlog && (
+            <>
+              <h3>
+                Синхронизация · {data.netlog.source === 'pc-cudy' ? 'ПК через Cudy' : 'MacBook через V2DPI'}
+              </h3>
+              <p>
+                {data.paused
+                  ? 'Отправка приостановлена'
+                  : data.netlog.failed
+                    ? 'Пакеты в очереди. Повтор через 5 минут.'
+                    : data.netlog.last
+                      ? 'Отправлено ' + new Date(data.netlog.last).toLocaleString('ru-RU')
+                      : 'Первая отправка в течение 5 минут'}
+              </p>
+            </>
+          )}
           <div className="actions">
             <Button size="sm" variant="outline" onClick={() => file.current.click()}>
               <FileUp />

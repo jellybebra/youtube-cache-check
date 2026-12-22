@@ -1,0 +1,27 @@
+services:
+  netlog:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PC_TOKEN: ${PC_TOKEN:?}
+      MAC_TOKEN: ${MAC_TOKEN:?}
+      READ_TOKEN: ${READ_TOKEN:?}
+    volumes:
+      - data:/data
+    networks: [proxy]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "${TRAEFIK_NETWORK:?}"
+      traefik.http.routers.netlog.rule: "Host(`${NETLOG_HOST:?}`) && (Path(`/netlog`) || Path(`/netlog/`) || Path(`/api/netlog/v1`) || PathPrefix(`/api/netlog/v1/`))"
+      traefik.http.routers.netlog.entrypoints: "${TRAEFIK_ENTRYPOINT:-websecure}"
+      traefik.http.routers.netlog.tls: "true"
+      traefik.http.services.netlog.loadbalancer.server.port: "8080"
+networks:
+  proxy:
+    external: true
+    name: "${TRAEFIK_NETWORK:?}"
+volumes:
+  data:

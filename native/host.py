@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read profile label, app version and excluded YouTube cache names. Never pass full settings to Chrome."""
+import hashlib
 import json
 import plistlib
 import re
@@ -38,6 +39,9 @@ def state():
     item = next((item for item in data.get('configurations', [])
                  if item['key'] == data.get('selectedProfileID')), {})
     name = item.get('name', 'V2DPI')
+    # Custom labels can contain private text. Only export a stable opaque tag.
+    key = str(item.get('key') or '')
+    tag = 'custom-' + hashlib.sha256(key.encode()).hexdigest()[:12] if key else 'unknown'
     if item.get('key', '').startswith('recommended:'):
         routes = item.get('routes') or {}
         if not routes:
@@ -45,10 +49,12 @@ def state():
             mode = 'vless' if legacy in ('blocked', 'all-vless', 'all-except-ru-vless') else 'zapret'
             routes = {'youtube': mode, 'twitter': mode}
         modes = {'zapret': 'zapret', 'vless': 'VLESS', 'warp': 'WARP'}
+        tag = 'builtin-' + '-'.join(
+            routes.get(k) if routes.get(k) in modes else 'other' for k in ('youtube', 'twitter'))
         yt = modes.get(routes.get('youtube'), '—')
         x = modes.get(routes.get('twitter'), '—')
         name = f'Встроенный · YouTube и X — {yt}' if yt == x else f'Встроенный · YouTube — {yt}, X — {x}'
-    result = {'profile': str(name)[:120], 'generation': pid, 'excluded': cache_rules(item)}
+    result = {'profile': str(name)[:120], 'generation': pid, 'tag': tag, 'excluded': cache_rules(item)}
     try:
         with open('/Applications/V2DPI.app/Contents/Info.plist', 'rb') as stream:
             result['version'] = plistlib.load(stream)['CFBundleShortVersionString']

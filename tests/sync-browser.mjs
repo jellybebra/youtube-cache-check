@@ -1,0 +1,137 @@
+// Start the real Go binary on loopback. Simulate an outage and restart Chromium
+// before delivery, using only a temporary profile, keys and extension copy.
+import { chromium } from 'playwright'
+import { randomBytes } from 'node:crypto'
+import { mkdtemp, writeFile, cp, rm, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createServer } from 'node:net'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { setTimeout as sleep } from 'node:timers/promises'
+import assert from 'node:assert/strict'
+
+const root = await mkdtemp(join(tmpdir(), 'netlog-check-'))
+const dir = join(root, 'extension')
+const probe = createServer().listen(0, '127.0.0.1')
+await once(probe, 'listening')
+const addr = '127.0.0.1:' + probe.address().port
+probe.close()
+await once(probe, 'close')
+const origin = 'http://' + addr
+const token = () => randomBytes(32).toString('hex')
+const env = {
+  ...process.env,
+  PC_TOKEN: token(),
+  MAC_TOKEN: token(),
+  READ_TOKEN: token(),
+  NETLOG_ADDR: addr,
+  NETLOG_DB: join(root, 'test.db'),
+}
+let browser, server, page, worker
+const url = origin + '/api/netlog/v1/batches'
+const auth = { Authorization: 'Bearer ' + env.READ_TOKEN }
+async function start() {
+  browser = await chromium.launchPersistentContext(join(root, 'profile'), {
+    channel: 'chromium',
+    executablePath: process.env.CHROMIUM,
+    args: ['--disable-extensions-except=' + dir, '--load-extension=' + dir],
+    viewport: { width: 456, height: 600 },
+  })
+  worker = browser.serviceWorkers()[0] || (await browser.waitForEvent('serviceworker', { timeout: 10000 }))
+  page = await browser.newPage()
+  page.setDefaultTimeout(7500)
+  await page.goto(worker.url().replace('worker.mjs', 'popup.html'))
+  await page.getByRole('button', { name: 'Настройки' }).click()
+  await page.getByText(/Синхронизация · ПК/).waitFor()
+}
+async function fire() {
+  await worker.evaluate(() => chrome.alarms.create('netlog', { when: Date.now() + 250, periodInMinutes: 5 }))
+}
+async function until(fn) {
+  for (let n = 0; n < 100; n++) {
+    if (await fn()) return
+    await sleep(100)
+  }
+  throw Error('Condition timed out: ' + fn.toString())
+}
+async function screens(p, name) {
+  if (!process.env.NETLOG_SCREEN) return
+  if (p === page) {
+    await p.screenshot({ path: join(process.env.NETLOG_SCREEN, name + 'Popup.png'), fullPage: true })
+    await p.goto(worker.url().replace('worker.mjs', 'popup.html?full'))
+    await p.getByRole('button', { name: 'Настройки' }).click()
+  }
+  for (const width of [840, 360]) {
+    await p.setViewportSize({ width, height: 700 })
+    await p.screenshot({ path: join(process.env.NETLOG_SCREEN, name + width + '.png'), fullPage: true })
+  }
+}
+try {
+  await cp(resolve('extension'), dir, { recursive: true, filter: (f) => !f.endsWith('netlog.local.json') })
+  const manifest = JSON.parse(await readFile(join(dir, 'manifest.json')))
+  manifest.host_permissions.push('http://127.0.0.1/*')
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest))
+  await writeFile(
+    join(dir, 'netlog.local.json'),
+    JSON.stringify({ origin, source: 'pc-cudy', token: env.PC_TOKEN }),
+  )
+  await start()
+  assert.equal(await worker.evaluate(async () => (await chrome.alarms.get('netlog')).periodInMinutes), 5)
+  await browser.route('https://www.youtube.com/**', (r) =>
+    r.fulfill({ contentType: 'text/html', body: '<main>PRIVATE_PAGE</main>' }),
+  )
+  await browser.route('https://rr1.googlevideo.com/**', (r) =>
+    r.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'PRIVATE_BODY' }),
+  )
+  const site = await browser.newPage()
+  await site.goto('https://www.youtube.com/watch?v=PRIVATE_VIDEO')
+  await site.evaluate(() =>
+    fetch('https://rr1.googlevideo.com/videoplayback?id=PRIVATE_ID').then((r) => r.status),
+  )
+  await fire()
+  await until(() =>
+    worker.evaluate(async () => (await chrome.storage.local.get('netlogFailed')).netlogFailed),
+  )
+  await browser.close()
+  server = spawn(process.env.NETLOG_EXE || resolve('server/netlog'), [], {
+    env,
+    stdio: 'inherit',
+    windowsHide: true,
+  })
+  await once(server, 'spawn')
+  await until(async () => (await fetch(url).catch(() => null))?.status === 401)
+  await start()
+  await page.getByText(/Пакеты в очереди/).waitFor()
+  await screens(page, 'offline')
+  await fire()
+  const read = async () => (await fetch(url, { headers: auth })).json()
+  await until(async () => (await read()).length === 2)
+  await until(() => worker.evaluate(async () => !!(await chrome.storage.local.get('netlogLast')).netlogLast))
+  const list = await read()
+  const rows = list.flatMap((b) => b.rows)
+  assert.equal(
+    rows.filter((r) => r.kind === 'network' && r.code === 'HTTP_503' && r.host === 'rr1.googlevideo.com')
+      .length,
+    1,
+  )
+  assert.ok(rows.some((r) => r.kind === 'youtube' && r.code === 'server'))
+  assert.doesNotMatch(JSON.stringify(list), /PRIVATE|videoplayback|cookie|https?:|Authorization/i)
+  await page.reload()
+  await page.getByRole('button', { name: 'Настройки' }).click()
+  await page.getByText(/Отправлено/).waitFor()
+  await screens(page, 'online')
+  const view = await browser.newPage()
+  await view.setExtraHTTPHeaders(auth)
+  await view.goto(origin + '/netlog')
+  await view.locator('summary').last().click()
+  await screens(view, 'dashboard')
+  console.log('Sync passed: MV3 → offline → restart → SQLite → protected reader')
+} finally {
+  await browser?.close()
+  if (server?.pid && server.exitCode === null) {
+    server.kill()
+    await once(server, 'exit')
+  }
+  await rm(root, { recursive: true, force: true, maxRetries: 3 })
+}
