@@ -1,4 +1,5 @@
 import { WEEK } from './journal.mjs'
+import { ignoredRequest, localHost } from './traffic.mjs'
 export const reasons = {
   cloudflare: 'Блокировка Cloudflare',
   cf1020: 'Cloudflare 1020',
@@ -11,7 +12,7 @@ export const reasons = {
 export function webHost(value) {
   try {
     const url = new URL(value)
-    if (['https:', 'http:'].includes(url.protocol)) return url.hostname
+    if (['https:', 'http:'].includes(url.protocol) && !localHost(url.hostname)) return url.hostname
   } catch {}
 }
 export function denial(d) {
@@ -19,8 +20,14 @@ export function denial(d) {
   const page = d.type === 'main_frame'
   const status = d.statusCode
   if (status !== 403 && status !== 451 && !(page && status === 401)) return
-  const target = webHost(d.url)
-  if (!target) return
+  let url
+  try {
+    url = new URL(d.url)
+  } catch {
+    return
+  }
+  if (!['https:', 'http:'].includes(url.protocol) || ignoredRequest(d, url)) return
+  const target = url.hostname
   return {
     time: Math.round(d.timeStamp),
     site: page ? target : webHost(d.initiator) || target,

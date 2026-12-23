@@ -1,16 +1,10 @@
+import { blocked, ignoredRequest, localHost } from './traffic.mjs'
+
 export const STEP = 15 * 60_000
 export const WEEK = 7 * 86400_000
 export const origins = ['https://*/*', 'http://*/*']
 export const bucket = (time) => Math.floor(time / STEP) * STEP
-const skipped = new Set([
-  'ERR_ABORTED',
-  'ERR_BLOCKED_BY_CLIENT',
-  'ERR_BLOCKED_BY_ADMINISTRATOR',
-  'ERR_BLOCKED_BY_RESPONSE',
-  'ERR_BLOCKED_BY_CSP',
-  'ERR_BLOCKED_BY_ORB',
-  'ERR_CACHE_MISS',
-])
+const skipped = new Set(['ERR_ABORTED', 'ERR_CACHE_MISS'])
 const changes = new Set(['ERR_NETWORK_CHANGED', 'ERR_NETWORK_IO_SUSPENDED', 'ERR_INTERNET_DISCONNECTED'])
 const types = new Map(
   Object.entries({
@@ -25,7 +19,7 @@ const types = new Map(
   }),
 )
 
-export function classify(d) {
+export function classify(d, responseStatus) {
   if (!Number.isInteger(d.tabId) || d.tabId < 0 || d.fromCache || d.incognito) return
   let url
   try {
@@ -33,20 +27,23 @@ export function classify(d) {
   } catch {
     return
   }
-  if (!['https:', 'http:'].includes(url.protocol)) return
+  if (!['https:', 'http:'].includes(url.protocol) || ignoredRequest(d, url)) return
   const host = url.hostname
   let site
   try {
     const source = d.type === 'main_frame' ? url : new URL(d.initiator)
-    if (['https:', 'http:'].includes(source.protocol)) site = source.hostname
+    if (['https:', 'http:'].includes(source.protocol) && !localHost(source.hostname)) site = source.hostname
   } catch {}
+  // A browser policy (e.g. CORS) may reject a response after HTTP headers.
+  // Don't turn an observed 403 into a second failure, or count a rejected 200 as OK.
+  const rejected = d.error === 'net::ERR_FAILED' && d.type !== 'main_frame' && responseStatus >= 200
+  const status = rejected ? responseStatus : d.statusCode
   let code
-  if (d.error) {
+  if (d.error && !rejected) {
     code = /^net::(ERR_[A-Z0-9_]+)$/.exec(d.error)?.[1]
-    if (!code || skipped.has(code)) return
-  } else if (d.statusCode === 429 || (d.statusCode >= 500 && d.statusCode < 600))
-    code = 'HTTP_' + d.statusCode
-  else if (!(d.statusCode >= 200 && d.statusCode < 400)) return
+    if (!code || skipped.has(code) || blocked(d.error)) return
+  } else if (status === 429 || (status >= 500 && status < 600)) code = 'HTTP_' + status
+  else if (rejected || !(status >= 200 && status < 400)) return
   const media =
     d.type === 'xmlhttprequest' &&
     ((/^\/videoplayback(?:\/|$)/.test(url.pathname) && /(^|\.)(?:googlevideo|c\.youtube)\.com$/.test(host)) ||

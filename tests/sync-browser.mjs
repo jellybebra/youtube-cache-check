@@ -2,7 +2,7 @@
 // before delivery, using only a temporary profile, keys and extension copy.
 import { chromium } from 'playwright'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, writeFile, cp, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, writeFile, cp, rm, readFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 
 const root = await mkdtemp(join(tmpdir(), 'netlog-check-'))
 const dir = join(root, 'extension')
+const blocker = join(root, 'blocker')
 const probe = createServer().listen(0, '127.0.0.1')
 await once(probe, 'listening')
 const addr = '127.0.0.1:' + probe.address().port
@@ -35,7 +36,7 @@ async function start() {
   browser = await chromium.launchPersistentContext(join(root, 'profile'), {
     channel: 'chromium',
     executablePath: process.env.CHROMIUM,
-    args: ['--disable-extensions-except=' + dir, '--load-extension=' + dir],
+    args: ['--disable-extensions-except=' + dir + ',' + blocker, '--load-extension=' + dir + ',' + blocker],
     viewport: { width: 456, height: 600 },
   })
   worker = browser.serviceWorkers()[0] || (await browser.waitForEvent('serviceworker', { timeout: 10000 }))
@@ -68,9 +69,32 @@ async function screens(p, name) {
   }
 }
 try {
+  // A separate extension blocks an otherwise unremarkable endpoint.
+  await mkdir(blocker)
+  await writeFile(
+    join(blocker, 'manifest.json'),
+    JSON.stringify({
+      name: 'Test blocker',
+      version: '1.0',
+      manifest_version: 3,
+      permissions: ['declarativeNetRequest'],
+      declarative_net_request: { rule_resources: [{ id: 'test', enabled: true, path: 'rules.json' }] },
+    }),
+  )
+  await writeFile(
+    join(blocker, 'rules.json'),
+    JSON.stringify([
+      {
+        id: 1,
+        action: { type: 'block' },
+        condition: { urlFilter: '||blocked.example.org^', resourceTypes: ['xmlhttprequest'] },
+      },
+    ]),
+  )
   await cp(resolve('extension'), dir, { recursive: true, filter: (f) => !f.endsWith('netlog.local.json') })
   const manifest = JSON.parse(await readFile(join(dir, 'manifest.json')))
-  manifest.host_permissions.push('http://127.0.0.1/*')
+  manifest.host_permissions.push(...manifest.optional_host_permissions)
+  delete manifest.optional_host_permissions
   await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest))
   await writeFile(
     join(dir, 'netlog.local.json'),
@@ -86,6 +110,33 @@ try {
   )
   const site = await browser.newPage()
   await site.goto('https://www.youtube.com/watch?v=PRIVATE_VIDEO')
+  // These must stay out of both local stats and the durable queue, even after restart.
+  await browser.route('https://play.google.com/**', (r) =>
+    r.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, body: 'ignored' }),
+  )
+  await browser.route('https://telemetry.music.yandex.net/**', (r) =>
+    r.fulfill({ status: 403, headers: { 'access-control-allow-origin': '*' }, body: 'ignored' }),
+  )
+  await browser.route(origin + '/local', (r) =>
+    r.fulfill({ status: 403, contentType: 'text/html', body: '<h1>Access denied</h1>' }),
+  )
+  const local = await browser.newPage()
+  assert.equal((await local.goto(origin + '/local')).status(), 403)
+  await browser.route(origin + '/error', (r) => r.fulfill({ status: 503, body: 'ignored' }))
+  assert.equal((await local.goto(origin + '/error')).status(), 503)
+  const blocked = site.waitForEvent('requestfailed', {
+    predicate: (r) => r.url() === 'https://blocked.example.org/api',
+    timeout: 5000,
+  })
+  await site.evaluate(() => fetch('https://blocked.example.org/api').catch(() => null))
+  assert.match((await blocked).failure().errorText, /ERR_BLOCKED_BY_CLIENT/)
+  assert.deepEqual(
+    await site.evaluate(async () => [
+      (await fetch('https://play.google.com/log?format=json')).status,
+      (await fetch('https://telemetry.music.yandex.net/event')).status,
+    ]),
+    [503, 403],
+  )
   await site.evaluate(() =>
     fetch('https://rr1.googlevideo.com/videoplayback?id=PRIVATE_ID').then((r) => r.status),
   )
@@ -93,6 +144,8 @@ try {
   await until(() =>
     worker.evaluate(async () => (await chrome.storage.local.get('netlogFailed')).netlogFailed),
   )
+  const ignored = /127\.0\.0\.1|play\.google\.com|telemetry\.music\.yandex\.net|blocked\.example\.org/
+  assert.doesNotMatch(JSON.stringify(await worker.evaluate(() => chrome.storage.local.get(null))), ignored)
   await browser.close()
   server = spawn(process.env.NETLOG_EXE || resolve('server/netlog'), [], {
     env,
@@ -110,6 +163,7 @@ try {
   await until(() => worker.evaluate(async () => !!(await chrome.storage.local.get('netlogLast')).netlogLast))
   const list = await read()
   const rows = list.flatMap((b) => b.rows)
+  assert.doesNotMatch(JSON.stringify(rows), ignored)
   assert.equal(
     rows.filter((r) => r.kind === 'network' && r.code === 'HTTP_503' && r.host === 'rr1.googlevideo.com')
       .length,

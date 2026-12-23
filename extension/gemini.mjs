@@ -1,3 +1,5 @@
+import { blocked, ignoredRequest } from './traffic.mjs'
+
 const origin = 'https://gemini.google.com'
 const domains = new Set([
   'gemini.google.com',
@@ -25,7 +27,9 @@ export function validNotice(sender, kind) {
 export function sampleGoogle(d) {
   if (d.initiator !== origin || d.incognito || d.tabId < 0 || d.frameId !== 0 || !d.documentId || d.fromCache)
     return
-  const { hostname, pathname, protocol } = new URL(d.url)
+  const url = new URL(d.url)
+  if (blocked(d.error) || ignoredRequest(d, url)) return
+  const { hostname, pathname, protocol } = url
   if (protocol !== 'https:' || !domains.has(hostname)) return
   const code = d.error
     ? /^net::(ERR_[A-Z0-9_]{1,60})$/.exec(d.error)?.[1]

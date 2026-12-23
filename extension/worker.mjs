@@ -261,6 +261,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         break
       }
       case 'clear':
+        responses.clear()
         await sync.clear()
         clearAccess()
         resetGoogle()
@@ -286,6 +287,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         )
         break
       case 'pause':
+        responses.clear()
         resetGoogle()
         paused = !!command.value
         if (paused) sync.stop()
@@ -402,8 +404,26 @@ async function flush() {
   await local.set(blocks)
   await sync.append(batch.map((e) => e.diagnostic))
 }
+// Only keep the HTTP status until completion. Redirects reuse request IDs.
+const responses = new Map()
+chrome.webRequest.onHeadersReceived.addListener(
+  (d) => {
+    if (paused || d.tabId < 0 || d.incognito || d.type === 'main_frame') return
+    responses.set(d.requestId, d.statusCode)
+    if (responses.size > 2048) responses.delete(responses.keys().next().value)
+  },
+  { urls: origins },
+)
+chrome.webRequest.onBeforeRedirect.addListener(
+  (d) => {
+    responses.delete(d.requestId)
+  },
+  { urls: origins },
+)
 function capture(d) {
-  const event = classify(d)
+  const status = responses.get(d.requestId)
+  responses.delete(d.requestId)
+  const event = classify(d, status)
   if (!event) return
   enqueue(async () => {
     if (paused) return
