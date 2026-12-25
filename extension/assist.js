@@ -11,10 +11,19 @@
     !document.querySelector('.ytp-live.ytp-live-badge, .ytp-live-broadcast')
   let close
   function prompt(video, offer, waiting) {
-    close?.()
     const id = watch()
-    const valid = () => watch() === id && id && normal(video) && waiting() && navigator.onLine
+    const valid = () => enabled && watch() === id && id && normal(video) && waiting() && navigator.onLine
     if (!valid() || document.hidden || !document.body || video.closest('.ytp-scrubbing')) return false
+    const query = new URL(location.href).searchParams
+    const initial = query.get('t') || query.get('start') || ''
+    const pos = Math.floor(
+      video.currentTime || (video.readyState === 0 && /^\d+s?$/.test(initial) ? parseInt(initial, 10) : 0),
+    )
+    return show(pos, offer, valid)
+  }
+
+  function show(pos, offer, valid, failed = false) {
+    close?.()
     const box = document.createElement('div')
     const root = box.attachShadow({ mode: 'closed' })
     const style = document.createElement('style')
@@ -36,20 +45,15 @@
     const panel = document.createElement('section')
     panel.setAttribute('role', 'status')
     const label = document.createElement('div')
-    label.textContent = 'Видео зависло'
+    label.textContent = failed ? 'Ошибка плеера' : 'Видео зависло'
     const hint = document.createElement('small')
-    label.append(hint)
+    if (!failed) label.append(hint)
     const retry = document.createElement('button')
     const dismiss = document.createElement('button')
     dismiss.setAttribute('aria-label', 'Закрыть')
     dismiss.textContent = '×'
     panel.append(label, retry, dismiss)
     root.append(style, panel)
-    const query = new URL(location.href).searchParams
-    const initial = query.get('t') || query.get('start') || ''
-    const pos = Math.floor(
-      video.currentTime || (video.readyState === 0 && /^\d+s?$/.test(initial) ? parseInt(initial, 10) : 0),
-    )
     const stamp = Math.floor(pos / 60) + ':' + String(pos % 60).padStart(2, '0')
     let skip = !!offer.ticket
     function render() {
@@ -102,6 +106,66 @@
     return true
   }
   globalThis.journalPrompt = prompt
+
+  // A fatal player error can reset currentTime or remove the video before
+  // the buffering timer fires. Keep only the last playing second in this tab.
+  let enabled = false
+  let last
+  function forget() {
+    last = undefined
+    close?.()
+  }
+  function setEnabled(value) {
+    enabled = value === true
+    if (!enabled) forget()
+  }
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'assistState') setEnabled(message.enabled)
+  })
+  send({ type: 'assistState' }).then(setEnabled)
+  document.addEventListener('yt-navigate-start', forget)
+  window.addEventListener('pagehide', forget)
+  document.addEventListener(
+    'timeupdate',
+    (event) => {
+      const video = event.target
+      if (
+        !enabled ||
+        !event.isTrusted ||
+        !(video instanceof HTMLVideoElement) ||
+        !normal(video) ||
+        video.paused ||
+        video.seeking ||
+        video.error ||
+        video.readyState < 2
+      )
+        return
+      const id = watch()
+      const pos = Math.floor(video.currentTime)
+      last = id && pos > 0 && video.currentTime < video.duration - 1 ? { id, pos } : undefined
+    },
+    true,
+  )
+
+  // Reuse the buffering guard. A player error alone cannot identify a bad
+  // cache, so this action must never install a blocking rule or log a stall.
+  globalThis.journalCheckError = () => {
+    if (!last) return
+    if (last.id !== watch()) return forget()
+    const point = last
+    const valid = () => {
+      if (!enabled || last !== point || watch() !== point.id || !navigator.onLine || document.hidden)
+        return false
+      const player = document.getElementById('movie_player')
+      if (!player || player.matches('.ad-showing, .ytp-scrubbing, .ytp-live')) return false
+      const error = player.querySelector('.ytp-error-content-wrap')
+      return !!(error?.getClientRects().length && error.innerText.trim())
+    }
+    if (!point.offered && valid()) {
+      point.offered = true
+      show(point.pos, {}, valid, true)
+    }
+  }
   const id = watch()
   if (!id) return
   send({ type: 'resume' }).then((attempt) => {

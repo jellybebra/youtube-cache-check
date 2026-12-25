@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Журнал сети",
   "description": "Сбои и доля ошибок по доменам, график запросов и диагностика YouTube. Синхронизация с личным сервером по настройке.",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
   "permissions": ["scripting", "webRequest", "storage", "alarms", "favicon", "declarativeNetRequestWithHostAccess"],

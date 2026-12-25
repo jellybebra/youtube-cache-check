@@ -58,6 +58,7 @@
   if (typeof window !== 'undefined' && window === top && location.origin === 'https://www.youtube.com') {
     const guard = setInterval(() => {
       if (!chrome.runtime?.id) return clearInterval(guard)
+      globalThis.journalCheckError?.()
       if (document.hidden || location.pathname !== '/watch') return
       const video = document.querySelector('#movie_player video')
       if (video && waiting(video)) observe(video)

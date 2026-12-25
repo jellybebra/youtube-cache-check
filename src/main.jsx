@@ -442,8 +442,8 @@ function Dashboard({ data, run, notice }) {
             <Switch checked={data.assist} onCheckedChange={(value) => run({ type: 'assist', value })} />
           </label>
           <p>
-            Показать кнопку повтора в плеере. По нажатию Chrome пропустит один сервер в этой вкладке на время
-            проверки.
+            При ошибке можно продолжить с последней позиции. При зависании можно временно пропустить
+            видеосервер в этой вкладке.
           </p>
           <label>
             Профиль V2DPI

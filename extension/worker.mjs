@@ -171,8 +171,22 @@ async function googleEvent(label, sender) {
   await local.set({ events: events.slice(-500) })
 }
 
+// Keep storage restricted to trusted contexts. Only the on/off bit is needed in the player.
+async function updatePlayerAssist() {
+  const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' })
+  await Promise.all(tabs.map(tab =>
+    chrome.tabs.sendMessage(tab.id, { type: 'assistState', enabled: !paused && assist }, { frameId: 0 })
+      .catch(() => {}) // The tab may be navigating or predate this extension.
+  ))
+}
+
 chrome.runtime.onMessage.addListener((command, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return
+  if (command?.type === 'assistState') {
+    if (sender.frameId !== 0 || !sender.url?.startsWith('https://www.youtube.com/')) return
+    enqueue(() => !paused && assist).then(reply, () => reply(false))
+    return true
+  }
   if (command?.type === 'gemini') {
     if (!validNotice(sender, command.kind)) return
     enqueue(() => googleEvent(command.kind, sender)).then(
@@ -237,6 +251,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       case 'assist':
         assist = !!command.value
         await local.set({ assist })
+        await updatePlayerAssist()
         if (!assist) await stopAll()
         break
       case 'archiveCDN': {
@@ -292,6 +307,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         paused = !!command.value
         if (paused) sync.stop()
         await local.set({ paused })
+        await updatePlayerAssist()
         await updateAccess(!paused && googleEnabled, true)
         if (paused) await stopAll()
         clearTimeout(timer)
