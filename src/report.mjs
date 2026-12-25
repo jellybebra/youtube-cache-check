@@ -1,3 +1,4 @@
+import { description, result } from '../extension/switches.mjs'
 import { accessGroups, reasons } from '../extension/access.mjs'
 import { summarize } from '../extension/journal.mjs'
 
@@ -87,6 +88,18 @@ function incident(row) {
   )
 }
 
+export function switchLine(row, now) {
+  return fields(
+    stamp(row.time),
+    'V2DPI ' + row.version,
+    row.host,
+    description(row),
+    row.code,
+    row.target,
+    result(row, now),
+  )
+}
+
 function cache(row, media) {
   const stat = media?.get(row.host)
   return fields(
@@ -146,6 +159,14 @@ export function buildReport(data, version, now = Date.now()) {
       ),
     ]),
   )
+  section(
+    'YouTube · пропуски по правилам V2DPI за 7 дней, до 200 записей',
+    (data.switches ?? []).filter((r) => r.time >= stats.start).map((r) => switchLine(r, now)),
+  )
+  if (data.groups?.length) {
+    lines.push('Группы · ' + data.groups.join(', '))
+    if (data.exceptions?.length) lines.push('Разрешены · ' + data.exceptions.join(', '))
+  }
   lines.push('', 'YouTube · накопительная статистика за всё время', 'Без известного хоста · ' + data.unknown)
   section(
     'Новые',

@@ -107,6 +107,7 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
       } else {
         assert.deepEqual(filter.urls,['https://*/*','http://*/*'])
         if (name==='onHeadersReceived') return
+        if (name==='onErrorOccurred') { events[name]=fn; return }
         const cdn=events[name]
         events[name]=d=>{cdn(d);fn(d)}
       }
@@ -209,6 +210,39 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
   await runtime.sendMessage('clear')
   await report(1, 5)
   assert.deepEqual((await runtime.sendMessage('list')).rows, [])
+  let notify
+  runtime.connectNative = () => ({
+    onMessage: { addListener(fn) { notify = fn } },
+    onDisconnect: { addListener() {} }, disconnect() {}
+  })
+  chrome.permissions.contains = async (q) => !!q.permissions?.includes('nativeMessaging')
+  await runtime.sendMessage({type:'profile', value:true})
+  notify({profile:'Test', version:'0.1.61', verified:true, groups:['example'], generation:'1'})
+  await runtime.sendMessage('list')
+  const media = { ...base, documentId:'private', timeStamp:20 }
+  const failure = { ...media, timeStamp:25, error:'net::ERR_CONNECTION_RESET' }
+  events.onBeforeRequest(media)
+  events.onErrorOccurred(failure)
+  events.onErrorOccurred({ ...failure, type:'other', url:'https://'+host+'/generate_204' })
+  const next = { ...media, timeStamp:30, requestId:'new', url:base.url.replace('example', 'fallback') }
+  events.onBeforeRequest(next)
+  events.onResponseStarted({ ...next, timeStamp:70, statusCode:200 })
+  const view = await runtime.sendMessage('list')
+  assert.equal(view.switches.length,1)
+  assert.equal(view.switches[0].ms,45)
+  assert.equal(view.switches[0].target,'rr1---sn-fallback.googlevideo.com')
+  assert.deepEqual(view.rows,[])
+  assert.deepEqual(view.blocks,{})
+  assert.doesNotMatch(JSON.stringify(disk),/secret|private|videoplayback/)
+  await runtime.sendMessage('clear')
+  assert.equal((await runtime.sendMessage('list')).switches.length,0)
+  await runtime.sendMessage({type:'profile', value:false})
+  events.onBeforeRequest(media)
+  events.onErrorOccurred(failure)
+  const offline = await runtime.sendMessage('list')
+  assert.equal(offline.rows[0].network,1)
+  assert.equal(offline.switches.length,0)
+
 })
 
 test('show first incident and sort by frequency, then latest time', () => {

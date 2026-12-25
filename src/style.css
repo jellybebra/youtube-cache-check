@@ -444,9 +444,12 @@ textarea {
 }
 .sections {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
   margin: 12px 0;
 }
 .sections button {
+  padding-inline: 5px;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -629,4 +632,16 @@ textarea {
   header h1 {
     margin-left: 0;
   }
+}
+.policy,
+.switchHint {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+}
+.policy summary {
+  cursor: pointer;
+}
+.policy p {
+  margin-top: 6px;
 }

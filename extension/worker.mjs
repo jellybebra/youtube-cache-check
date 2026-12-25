@@ -1,3 +1,4 @@
+import { policy, observe, recent, update, expectedProbe } from './switches.mjs'
 import { createSync } from './sync.mjs'
 import { wireAccess, loadAccess, flushAccess, updateAccess, clearAccess } from './access-worker.mjs'
 import { geminiUrls, nearby, sampleGoogle, validNotice } from './gemini.mjs'
@@ -18,7 +19,8 @@ const { session, local } = chrome.storage
 let paused = false
 let profile = '',
   version = '',
-  excluded = [],
+  excluded = policy(),
+  generation = 0,
   assist = true
 wire(enqueue)
 const sync = createSync(local)
@@ -108,18 +110,26 @@ for (const [name, stage] of Object.entries({
   onResponseStarted: 'response',
   onBeforeRedirect: 'redirect',
   onCompleted: 'done',
-  onErrorOccurred: 'error',
 })) {
   chrome.webRequest[name].addListener((details) => {
     const event = sample(stage, details)
-    if (!event) return
-    enqueue(async () => {
-      const monitor = await read()
-      if (paused) return
-      const episode = apply(monitor, event)
-      await save(monitor, episode ? [episode] : [])
-    })
+    if (event) enqueue(() => media(event))
   }, filter)
+}
+
+// Process the media error and the general request in one queue operation so
+// a verified skip is never double counted in the overview or sync.
+async function media(event) {
+  if (paused) return
+  const monitor = await read()
+  const action = observe(monitor, event, excluded, generation)
+  if (action) {
+    const { switches = [] } = await local.get('switches')
+    await local.set({ switches: update(switches, action, version, Date.now()) })
+  }
+  const episode = !action?.skip && apply(monitor, event)
+  await save(monitor, episode ? [episode] : [])
+  return !!action?.skip
 }
 
 // Read no request bodies or headers. Status is available before a stream closes.
@@ -290,6 +300,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
               [
                 'journal',
                 'unknown',
+                'switches',
                 'events',
                 'access',
                 'archive',
@@ -334,6 +345,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       journal = {},
       previousCDN = {},
       past = [],
+      switches = [],
       unknown = 0,
       events = [],
       access = [],
@@ -345,11 +357,19 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       ...blocks
     } = await local.get(null)
     combine(journal, previousCDN)
+    const decisions = recent(switches, Date.now())
+    const visible = new Set(excluded.names)
+    for (const host of Object.keys(journal)) if (excluded.includes(host)) visible.add(host)
+    for (const { host } of decisions) if (excluded.includes(host)) visible.add(host)
     return {
       paused,
       assist,
       version,
-      excluded,
+      excluded: [...visible],
+      groups: excluded.groups,
+      exceptions: excluded.exceptions,
+      verified: excluded.verified,
+      switches: decisions,
       past: past.map((r) => ({ ...r, total: r.network + r.server + r.slow + (r.buffering ?? 0) })),
       profile,
       connectionError,
@@ -389,7 +409,9 @@ const keys = async () => (local.getKeys ? local.getKeys() : Object.keys(await lo
 async function prune() {
   const expired = (await keys()).filter((k) => /^b\d+$/.test(k) && +k.slice(1) < bucket(Date.now() - WEEK))
   if (expired.length) await local.remove(expired)
-  const { events = [] } = await local.get('events')
+  const { events = [], switches = [] } = await local.get(['events', 'switches'])
+  const valid = recent(switches, Date.now())
+  if (valid.length !== switches.length) await local.set({ switches: valid })
   const kept = events.filter((e) => e.time >= Date.now() - WEEK)
   if (kept.length !== events.length) await local.set({ events: kept })
 }
@@ -440,9 +462,15 @@ function capture(d) {
   const status = responses.get(d.requestId)
   responses.delete(d.requestId)
   const event = classify(d, status)
-  if (!event) return
+  const error = d.error && !d.incognito && d.url.includes('/videoplayback') && sample('error', d)
+  if (!event && !error) return
+  const refusal = !status && ['net::ERR_CONNECTION_RESET', 'net::ERR_NAME_NOT_RESOLVED'].includes(d.error)
+  if (refusal && expectedProbe(d, excluded)) return
+  if (error && refusal && !new URL(d.url).port) error.refusal = d.error.slice(5)
   enqueue(async () => {
     if (paused) return
+    if (error && (await media(error))) return
+    if (!event) return
     event.diagnostic = sync.row('network', event.code || 'ok', event.host, event.time)
     pending.push(event)
     flushTimer ??= setTimeout(() => enqueue(flush), 500)
@@ -475,7 +503,8 @@ async function connect() {
     sync.profile()
     profile = ''
     version = ''
-    excluded = []
+    excluded = policy()
+    generation = 0
     await session.remove('active')
     return
   }
@@ -490,7 +519,8 @@ async function connect() {
     sync.profile()
     profile = ''
     version = ''
-    excluded = []
+    excluded = policy()
+    generation = 0
     connectionError = reason || 'Нет ответа от помощника'
     session.set({ live: connectionError })
   })
@@ -501,7 +531,8 @@ async function connect() {
       sync.profile(state)
       profile = state.profile.slice(0, 120)
       version = typeof state.version === 'string' ? state.version.slice(0, 24) : ''
-      excluded = Array.isArray(state.excluded) ? state.excluded.filter((x) => edge.test(x)) : []
+      excluded = policy(state)
+      generation = excluded.verified ? crypto.randomUUID() : 0
       if (!active || active.profile !== profile || active.generation !== state.generation)
         await marker(active?.profile === profile ? 'reconnect' : 'profile')
       await session.set({ active: { profile, generation: state.generation }, live: profile })

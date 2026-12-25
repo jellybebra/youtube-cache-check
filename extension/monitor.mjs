@@ -60,7 +60,9 @@ export function apply(state, event) {
   const item = index < 0 ? null : pending.splice(index, 1)[0]
   if (stage === 'start') {
     state.evidence = state.evidence.filter(item => time - item.end < 15000)
-    pending.push({ id, host, tab, frame, document, start: time })
+    const request = { id, host, tab, frame, document, start: time }
+    if (event.generation) request.generation = event.generation
+    pending.push(request)
     if (pending.length > 128) pending.shift()
     return
   }

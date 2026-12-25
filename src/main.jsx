@@ -1,4 +1,5 @@
-import { names, downloadReport } from './report.mjs'
+import { description, result, WINDOW } from '../extension/switches.mjs'
+import { names, downloadReport, switchLine } from './report.mjs'
 import Access from './Access'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -307,6 +308,17 @@ function Dashboard({ data, run, notice }) {
     [raw, setRaw] = useState('')
   const [section, setSection] = useState('Новые')
   const [exporting, setExporting] = useState(false)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (tab !== 'YouTube' || section !== 'V2DPI') return
+    const deadlines = (data.switches ?? [])
+      .filter((r) => !r.target)
+      .map((r) => r.time + WINDOW)
+      .filter((t) => t > now)
+    if (!deadlines.length) return
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Math.min(...deadlines) - Date.now() + 1))
+    return () => clearTimeout(timer)
+  }, [tab, section, data.switches, now])
   async function download() {
     setExporting(true)
     try {
@@ -327,6 +339,7 @@ function Dashboard({ data, run, notice }) {
       (host) => data.rows.find((r) => r.host === host) ?? { host, network: 0, server: 0, slow: 0, total: 0 },
     ),
     История: data.past,
+    V2DPI: data.switches ?? [],
   }
   const stats = summarize(data.blocks, Date.now(), hours, kind, domain)
   const events = data.events.filter((e) => e.time >= stats.start).reverse()
@@ -341,12 +354,15 @@ function Dashboard({ data, run, notice }) {
   const match = (s) => s.toLowerCase().includes(search.trim().toLowerCase())
   const overview = tab === 'Обзор',
     cdn = tab === 'YouTube',
+    decisions = cdn && section === 'V2DPI',
     settings = tab === 'Настройки',
     history = tab === 'Архив'
   const rows = (overview ? stats.rows : cdn ? groups[section] : data.archive).filter(
-    (r) => match(r.name ?? r.host) || (r.hosts && [...r.hosts].some(match)),
+    (r) => match(r.name ?? r.host) || (r.target && match(r.target)) || (r.hosts && [...r.hosts].some(match)),
   )
-  const hosts = rows.flatMap((r) => (r.host ? [r.host] : [...r.hosts]))
+  const hosts = decisions
+    ? [...new Set(rows.flatMap((r) => [r.host, r.target].filter(Boolean)))]
+    : rows.flatMap((r) => (r.host ? [r.host] : [...r.hosts]))
   async function permission(which, value) {
     const request = which === 'all' ? { origins } : { permissions: ['nativeMessaging'] }
     try {
@@ -371,7 +387,9 @@ function Dashboard({ data, run, notice }) {
   async function copyReport() {
     try {
       const week = summarize(data.blocks, Date.now(), 168, 'Медиа', 'YouTube')
-      await navigator.clipboard.writeText(report(rows, data, week.rows))
+      await navigator.clipboard.writeText(
+        decisions ? rows.map((r) => switchLine(r, Date.now())).join('\n') : report(rows, data, week.rows),
+      )
       notice('Отчёт скопирован')
     } catch {
       notice('Не удалось скопировать')
@@ -691,11 +709,34 @@ function Dashboard({ data, run, notice }) {
                 ))}
               </div>
               {section === 'Новые' && !!data.unknown && <p>Без известного хоста · {data.unknown}</p>}
-              {section === 'Исключены' && (
-                <p>
-                  {data.version
-                    ? 'Именные исключения выбранного профиля V2DPI'
-                    : 'Нужна связь с помощником V2DPI на Mac'}
+              {section === 'Исключены' &&
+                (data.groups?.length ? (
+                  <details className="policy">
+                    <summary>Исключённые группы · {data.groups.length}</summary>
+                    {data.groups.map((g) => (
+                      <div key={g}>{g}</div>
+                    ))}
+                    {!!data.exceptions.length && <p>Разрешены внутри групп</p>}
+                    {data.exceptions.map((h) => (
+                      <div key={h}>{h}</div>
+                    ))}
+                  </details>
+                ) : (
+                  <p>
+                    {data.version && data.excluded.length
+                      ? 'Именные исключения выбранного профиля V2DPI'
+                      : 'Нет подтверждённых исключений'}
+                  </p>
+                ))}
+              {decisions && (
+                <p className="switchHint">
+                  {data.verified
+                    ? 'Пропуски по правилам профиля · 7 дней, до 200 записей'
+                    : !data.trackProfile
+                      ? 'Для новых записей включите «Профиль V2DPI» в настройках'
+                      : data.paused
+                        ? 'Сбор приостановлен'
+                        : 'Помощник не подтвердил активный профиль V2DPI'}
                 </p>
               )}
             </>
@@ -748,7 +789,26 @@ function Dashboard({ data, run, notice }) {
                 </Empty>
               )}
               {rows.map((r) =>
-                overview ? (
+                decisions ? (
+                  <Row
+                    key={r.key}
+                    name={r.host.replace(/\.googlevideo\.com$/, '')}
+                    site="www.youtube.com"
+                    info={clock(r.time)}
+                    amount={r.target ? r.ms + ' мс' : '—'}
+                  >
+                    <p>
+                      {day(r.time)} · {new Date(r.time).toLocaleTimeString('ru-RU')} · V2DPI {r.version}
+                    </p>
+                    <div>{r.host}</div>
+                    <div>{description(r)}</div>
+                    <code>{r.code}</code>
+                    <div className="probe">
+                      {r.target && <div>{r.target}</div>}
+                      <div>{result(r, Math.max(now, Date.now()))}</div>
+                    </div>
+                  </Row>
+                ) : overview ? (
                   <Row
                     key={tab + r.name}
                     name={r.name}
@@ -795,7 +855,11 @@ function Dashboard({ data, run, notice }) {
                         {r.lastAt ? (
                           <p>Последний сбой · {stamp(r.lastAt)}</p>
                         ) : (
-                          <p>Нет записей о сбоях с известной датой</p>
+                          <p>
+                            {section === 'Исключены'
+                              ? 'Сбоев не зарегистрировано'
+                              : 'Нет записей о сбоях с известной датой'}
+                          </p>
                         )}
                         {r.context && <p>{r.context}</p>}
                         {Object.entries(labels).map(([k, l]) =>
