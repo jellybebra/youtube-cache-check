@@ -54,9 +54,17 @@ export function aggregateAccess(rows, now) {
   const groups = new Map()
   for (const row of rows) {
     if (row.time < now - WEEK) continue
-    const key = [Math.floor(row.time / 900000), row.site, row.target, row.scope, row.status, row.kind].join(
-      '|',
-    )
+    const key = [
+      Math.floor(row.time / 900000),
+      row.site,
+      row.target,
+      row.scope,
+      row.method,
+      row.status,
+      row.kind,
+      row.network,
+      row.variant,
+    ].join('|')
     const old = groups.get(key)
     groups.set(key, {
       ...row,

@@ -1,34 +1,24 @@
-import { description, result, WINDOW } from '../extension/switches.mjs'
-import { names, downloadReport, switchLine } from './report.mjs'
-import Access from './Access'
+import { inScope } from '../extension/context.mjs'
+import { Profile, Scope, NetworkSettings, profileName, networkName } from './Profiles'
+import { names, accessRows } from './report.mjs'
+import { reasons } from '../extension/access.mjs'
 import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
-  Archive,
   Globe,
-  FileText,
   ArrowLeft,
-  ArrowUpRight,
   ChevronDown,
-  Copy,
-  Download,
-  FileUp,
-  Pause,
-  Play,
   Settings2,
   Trash2,
   Wifi,
-  Radio,
   Inbox,
-  Search,
-  SquareArrowOutUpRight,
+  History,
 } from 'lucide-react'
 import { Button } from './ui/button'
-import { Tabs, TabsList, TabsTrigger } from './ui/tabs'
 import { Switch } from './ui/switch'
 import { origins, summarize } from '../extension/journal.mjs'
-import { edge, report } from '../extension/recovery.mjs'
+import { edge } from '../extension/recovery.mjs'
 import './style.css'
 
 const wide = location.search === '?full'
@@ -45,19 +35,6 @@ const clock = (t) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', 
 const day = (t) =>
   new Date(t).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '')
 const stamp = (t) => (t ? day(t) + ' · ' + clock(t) : 'Время неизвестно')
-const labels = { network: 'Сеть', server: 'HTTP 5xx', slow: 'Ответ ≥ 3 с', buffering: 'Буферизация' }
-const filters = [
-  'Все',
-  'Медиа',
-  'Картинки',
-  'API',
-  'Страницы',
-  'Фреймы',
-  'Скрипты',
-  'Стили',
-  'Шрифты',
-  'Прочее',
-]
 function Icon({ label, children, ...props }) {
   return (
     <Button variant="ghost" size="icon-sm" title={label} aria-label={label} {...props}>
@@ -164,7 +141,11 @@ function Chart({ stats, events, hours }) {
       {current && (
         <>
           <i className="cursor" style={{ left: x(at) / 4 + '%', top: y(at) / 0.98 + '%' }} />
-          <div className={'tip ' + (at >= points.length / 2 ? 'left' : '')} style={{ left: x(at) / 4 + '%' }}>
+          <div
+            role="status"
+            className={'tip ' + (at >= points.length / 2 ? 'left' : '')}
+            style={{ left: x(at) / 4 + '%' }}
+          >
             <b>
               {label(current.time)} · {fmt(current.failed)} сб.
             </b>
@@ -175,7 +156,7 @@ function Chart({ stats, events, hours }) {
               ?.slice(-2)
               .map((e, i) => (
                 <div key={i}>
-                  {clock(e.time)} · {names[e.label]} {e.profile && '· ' + e.profile}
+                  {clock(e.time)} · {names[e.label]} {e.variant && e.profile && '· ' + e.profile}
                 </div>
               ))}
           </div>
@@ -218,21 +199,8 @@ function SiteIcon({ name, site }) {
     </div>
   )
 }
-function GeminiEvent({ event, notice }) {
+function GeminiEvent({ event }) {
   const time = (t) => new Date(t).toLocaleTimeString('ru-RU')
-  const lines = event.requests.map((r) =>
-    [time(r.time), r.host, r.generate ? 'Генерация' : '', r.code].filter(Boolean).join(' · '),
-  )
-  async function copyEvent() {
-    try {
-      await navigator.clipboard.writeText(
-        [names[event.label], new Date(event.time).toLocaleString('ru-RU'), ...lines].join('\n'),
-      )
-      notice('Отчёт скопирован')
-    } catch {
-      notice('Не удалось скопировать')
-    }
-  }
   return (
     <details className="geminiEvent">
       <summary>
@@ -245,10 +213,7 @@ function GeminiEvent({ event, notice }) {
       </summary>
       <div className="geminiBody">
         <div className="geminiHead">
-          <span>{lines.length ? 'Запросы за 20 с до сбоя' : 'Нет данных о запросах'}</span>
-          <Button size="sm" variant="outline" onClick={copyEvent}>
-            <Copy /> Отчёт
-          </Button>
+          <span>{event.requests.length ? 'Запросы за 20 с до сбоя' : 'Нет данных о запросах'}</span>
         </div>
         {event.requests.map((r, i) => (
           <div className="geminiRequest" key={i}>
@@ -264,24 +229,19 @@ function GeminiEvent({ event, notice }) {
     </details>
   )
 }
-function Row({ name, site, amount, info, children, onClick }) {
+function Row({ name, site, amount, info, children, denied }) {
   const [expanded, toggle] = useState(false)
   return (
     <div className="entry">
-      <button
-        className="row"
-        aria-expanded={onClick ? undefined : expanded}
-        onClick={onClick ?? (() => toggle(!expanded))}
-      >
+      <button className="row" aria-expanded={expanded} onClick={() => toggle(!expanded)}>
         <SiteIcon key={site || name} name={name} site={site} />
-        <span>{name}</span>
+        <span>
+          {name}
+          {!!denied && <small className="denied">Отказов в доступе · {fmt(denied)}</small>}
+        </span>
         <small>{info}</small>
         <b>{amount}</b>
-        {onClick ? (
-          <ArrowUpRight size={14} />
-        ) : (
-          <ChevronDown className={expanded ? 'rotate-180' : ''} size={14} />
-        )}
+        <ChevronDown className={expanded ? 'rotate-180' : ''} size={14} />
       </button>
       {expanded && <div className="details">{children}</div>}
     </div>
@@ -296,73 +256,92 @@ function Codes({ codes }) {
       </div>
     ))
 }
+function Rate({ item, children }) {
+  return (
+    <div className="rate">
+      <div>{children}</div>
+      <small>
+        {fmt(item.failed)} из {fmt(item.total)}
+      </small>
+      <b>{percent(item.failed, item.total)}</b>
+    </div>
+  )
+}
+function FailureList({ failures }) {
+  const [limit, setLimit] = useState(10)
+  if (!failures.length) return null
+  return (
+    <>
+      <h3>Сбои</h3>
+      {failures.slice(0, limit).map(({ host, method, code, reason, count }) => (
+        <div className="failure" key={[host, method, code, reason].join('|')}>
+          <div className="failureTarget">
+            {method && <code>{method}</code>}
+            <span>{host}</span>
+          </div>
+          <div className="failureReason">
+            {reason && <span>{reasons[reason]}</span>}
+            {code && <code>{code.replace('HTTP_', 'HTTP ')}</code>}
+          </div>
+          <b>{fmt(count)}</b>
+        </div>
+      ))}
+      {failures.length > limit && (
+        <Button variant="ghost" size="sm" onClick={() => setLimit(limit + 20)}>
+          Показать ещё
+        </Button>
+      )}
+    </>
+  )
+}
+function SiteDetails({ row, data }) {
+  const comparisons = [...row.comparisons.values()].sort(
+    (a, b) => networkName(data, a.network).localeCompare(networkName(data, b.network)) || b.total - a.total,
+  )
+  return (
+    <div className="siteDetails">
+      {(comparisons.length > 1 ||
+        comparisons.some((c) => c.network !== 'unknown' || c.variant !== 'unknown')) && (
+        <>
+          <h3>Сети и профили</h3>
+          {comparisons.map((item) => (
+            <Profile
+              key={item.network + item.variant}
+              data={data}
+              variant={item.variant}
+              network={item.network}
+              wrap={(label) => <Rate item={item}>{label}</Rate>}
+            />
+          ))}
+        </>
+      )}
+      <FailureList failures={row.failures} />
+    </div>
+  )
+}
 function Dashboard({ data, run, notice }) {
   const [tab, setTab] = useState('Обзор'),
-    [hours, setHours] = useState(24),
-    [kind, setKind] = useState('Все')
-  const [domain, setDomain] = useState(''),
-    [search, setSearch] = useState(''),
+    [hours, setHours] = useState(24)
+  const [scope, setScope] = useState({ network: '', variant: '' }),
     [confirm, setConfirm] = useState(false)
-  const file = useRef()
-  const [paste, setPaste] = useState(false),
-    [raw, setRaw] = useState('')
-  const [section, setSection] = useState('Новые')
-  const [exporting, setExporting] = useState(false)
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (tab !== 'YouTube' || section !== 'V2DPI') return
-    const deadlines = (data.switches ?? [])
-      .filter((r) => !r.target)
-      .map((r) => r.time + WINDOW)
-      .filter((t) => t > now)
-    if (!deadlines.length) return
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Math.min(...deadlines) - Date.now() + 1))
-    return () => clearTimeout(timer)
-  }, [tab, section, data.switches, now])
-  async function download() {
-    setExporting(true)
-    try {
-      // The list command flushes pending network and access counters before reading.
-      const snapshot = await chrome.runtime.sendMessage({ type: 'list' })
-      if (!snapshot) throw Error()
-      downloadReport(snapshot, chrome.runtime.getManifest().version)
-    } catch {
-      notice('Не удалось скачать отчёт')
-    } finally {
-      setExporting(false)
-    }
-  }
-  const [checking, setChecking] = useState('')
-  const groups = {
-    Новые: data.rows.filter((r) => !data.excluded.includes(r.host)),
-    Исключены: data.excluded.map(
-      (host) => data.rows.find((r) => r.host === host) ?? { host, network: 0, server: 0, slow: 0, total: 0 },
-    ),
-    История: data.past,
-    V2DPI: data.switches ?? [],
-  }
-  const stats = summarize(data.blocks, Date.now(), hours, kind, domain)
-  const events = data.events.filter((e) => e.time >= stats.start).reverse()
+  const time = Date.now()
+  const stats = React.useMemo(
+    () =>
+      summarize(data.blocks, time, hours, 'Все', '', {
+        ...scope,
+        access: accessRows(data),
+      }),
+    [data, hours, scope, Math.floor(time / 900000)],
+  )
+  const events = data.events.filter((e) => e.time >= stats.start && inScope(e, scope)).reverse()
   function go(t) {
-    setPaste(false)
-    setRaw('')
     setTab(t)
-    setSearch('')
-    setDomain('')
+    window.scrollTo(0, 0)
     setConfirm(false)
   }
-  const match = (s) => s.toLowerCase().includes(search.trim().toLowerCase())
   const overview = tab === 'Обзор',
-    cdn = tab === 'YouTube',
-    decisions = cdn && section === 'V2DPI',
     settings = tab === 'Настройки',
     history = tab === 'Архив'
-  const rows = (overview ? stats.rows : cdn ? groups[section] : data.archive).filter(
-    (r) => match(r.name ?? r.host) || (r.target && match(r.target)) || (r.hosts && [...r.hosts].some(match)),
-  )
-  const hosts = decisions
-    ? [...new Set(rows.flatMap((r) => [r.host, r.target].filter(Boolean)))]
-    : rows.flatMap((r) => (r.host ? [r.host] : [...r.hosts]))
   async function permission(which, value) {
     const request = which === 'all' ? { origins } : { permissions: ['nativeMessaging'] }
     try {
@@ -373,36 +352,6 @@ function Dashboard({ data, run, notice }) {
       notice('Не удалось изменить доступ')
     }
   }
-  async function check(host) {
-    setChecking(host)
-    try {
-      if (!(await chrome.runtime.sendMessage({ type: 'check', host }))) notice('Обновите список и повторите')
-      await run()
-    } catch {
-      notice('Проверка недоступна')
-    } finally {
-      setChecking('')
-    }
-  }
-  async function copyReport() {
-    try {
-      const week = summarize(data.blocks, Date.now(), 168, 'Медиа', 'YouTube')
-      await navigator.clipboard.writeText(
-        decisions ? rows.map((r) => switchLine(r, Date.now())).join('\n') : report(rows, data, week.rows),
-      )
-      notice('Отчёт скопирован')
-    } catch {
-      notice('Не удалось скопировать')
-    }
-  }
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(hosts.join('\n'))
-      notice('Домены скопированы')
-    } catch {
-      notice('Не удалось скопировать')
-    }
-  }
   return (
     <>
       <header>
@@ -410,34 +359,23 @@ function Dashboard({ data, run, notice }) {
           <Activity size={18} />
         </span>
         <h1>Журнал сети</h1>
-        <Button
-          variant="outline"
-          size="sm"
-          title="Скачать сводный отчёт за 7 дней и статистику YouTube"
-          onClick={download}
-          disabled={exporting}
-        >
-          <Download /> Скачать .txt
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="pauseToggle"
-          aria-label={data.paused ? 'Продолжить' : 'Пауза'}
-          onClick={() => run({ type: 'pause', value: !data.paused })}
-          title={data.paused ? 'Возобновить сбор' : 'Приостановить сбор'}
-        >
-          {data.paused ? <Play /> : <Pause />}
-          <span>{data.paused ? 'Продолжить' : 'Пауза'}</span>
-        </Button>
-        {!wide && (
-          <Icon
-            label="Открыть в новой вкладке"
-            onClick={() => chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?full') })}
-          >
-            <SquareArrowOutUpRight />
-          </Icon>
+        {data.netlog && (
+          <button className="syncStatus" onClick={() => go('Настройки')} title="Синхронизация">
+            <i className={data.netlog.failed ? 'waiting' : data.netlog.last ? 'sent' : ''} />
+            {data.netlog.failed
+              ? 'В очереди'
+              : data.netlog.last
+                ? 'Отправлено ' + clock(data.netlog.last)
+                : 'Синхронизация'}
+          </button>
         )}
+        <Icon
+          label="События"
+          aria-pressed={tab === 'События'}
+          onClick={() => go(tab === 'События' ? 'Обзор' : 'События')}
+        >
+          <History />
+        </Icon>
         <Icon label="Настройки" onClick={() => go(settings ? 'Обзор' : 'Настройки')}>
           <Settings2 />
         </Icon>
@@ -464,90 +402,38 @@ function Dashboard({ data, run, notice }) {
             видеосервер в этой вкладке.
           </p>
           <label>
-            Профиль V2DPI
+            Сеть и профиль V2DPI
             <Switch checked={data.trackProfile} onCheckedChange={(v) => permission('profile', v)} />
           </label>
           <p>
-            {data.paused
-              ? 'Сбор приостановлен'
-              : data.profile ||
-                (data.trackProfile
-                  ? data.connectionError
-                    ? 'Нет связи с помощником V2DPI. ' + data.connectionError
-                    : 'Подключение к V2DPI…'
-                  : 'Для отметок о смене профиля нужен локальный помощник на Mac.')}
+            {data.trackProfile
+              ? data.connectionError
+                ? 'Нет связи с помощником V2DPI. ' + data.connectionError
+                : data.profile || 'Подключение к V2DPI…'
+              : 'Для автоматического определения нужен помощник на Mac.'}
           </p>
+          <NetworkSettings key={data.current?.network} data={data} run={run} notice={notice} />
+          {!data.netlog && <p className="syncOff">Сервер не настроен. Данные хранятся на устройстве.</p>}
           {data.netlog && (
             <>
               <h3>
                 Синхронизация · {data.netlog.source === 'pc-cudy' ? 'ПК через Cudy' : 'MacBook через V2DPI'}
               </h3>
               <p>
-                {data.paused
-                  ? 'Отправка приостановлена'
-                  : data.netlog.failed
-                    ? 'Пакеты в очереди. Повтор через 5 минут.'
-                    : data.netlog.last
-                      ? 'Отправлено ' + new Date(data.netlog.last).toLocaleString('ru-RU')
-                      : 'Первая отправка в течение 5 минут'}
+                {data.netlog.failed
+                  ? 'Пакеты в очереди. Повтор через 5 минут.'
+                  : data.netlog.last
+                    ? 'Отправлено ' + new Date(data.netlog.last).toLocaleString('ru-RU')
+                    : 'Первая отправка в течение 5 минут'}
               </p>
             </>
           )}
-          <div className="actions">
-            <Button size="sm" variant="outline" onClick={() => file.current.click()}>
-              <FileUp />
-              {data.archive.length ? 'Заменить архив' : 'Импорт журнала'}
-            </Button>
-            <input
-              hidden
-              ref={file}
-              type="file"
-              accept=".txt,text/plain"
-              onChange={async (e) => {
-                const f = e.target.files[0]
-                e.target.value = ''
-                if (!f) return
-                if (f.size > 400000) return notice('Слишком большой файл')
-                try {
-                  if (await run({ type: 'import', text: await f.text() })) go('Архив')
-                } catch {
-                  notice('Не удалось прочитать файл')
-                }
-              }}
-            />
-            <Button size="sm" variant="outline" onClick={() => setPaste(!paste)}>
-              Из текста
-            </Button>
-            {data.archive.length > 0 && (
+          {!!data.archive.length && (
+            <div className="actions">
               <Button size="sm" variant="outline" onClick={() => go('Архив')}>
                 Архив
               </Button>
-            )}
-          </div>
-          {paste ? (
-            <>
-              <textarea
-                aria-label="Текст старого журнала"
-                rows={4}
-                maxLength={200000}
-                placeholder="Вставьте строки старого журнала или YouTube CDN"
-                value={raw}
-                onChange={(e) => setRaw(e.target.value)}
-              />
-              <Button
-                size="sm"
-                disabled={!raw.trim()}
-                onClick={async () => {
-                  const yt = !raw.includes('ошибок открытия страницы')
-                  if (await run({ type: yt ? 'importCDN' : 'import', text: raw }))
-                    go(yt ? 'YouTube' : 'Архив')
-                }}
-              >
-                Загрузить сводку
-              </Button>
-            </>
-          ) : (
-            <p>Текстовая сводка старого журнала хранится отдельно от графика.</p>
+            </div>
           )}
           <footer>
             {confirm ? (
@@ -560,7 +446,10 @@ function Dashboard({ data, run, notice }) {
                   size="sm"
                   variant="destructive"
                   onClick={async () => {
-                    if (await run({ type: 'clear' })) go('Обзор')
+                    if (await run({ type: 'clear' })) {
+                      setScope({ network: '', variant: '' })
+                      go('Обзор')
+                    }
                   }}
                 >
                   Удалить
@@ -581,49 +470,28 @@ function Dashboard({ data, run, notice }) {
               <Icon label="Назад" onClick={() => go('Настройки')}>
                 <ArrowLeft />
               </Icon>
-              Архив · {fmt(rows.reduce((n, r) => n + r.count, 0))} сбоев
+              Архив · {fmt(data.archive.reduce((n, r) => n + r.count, 0))} сбоев
             </h2>
-          ) : (
-            <Tabs value={tab} onValueChange={go}>
-              <TabsList className="w-full">
-                {['Обзор', 'Доступ', 'YouTube', 'События'].map((t) => (
-                  <TabsTrigger key={t} value={t}>
-                    {t}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
-          )}
-          {data.paused ? (
-            <div className="strip">Сбор приостановлен</div>
-          ) : !data.all && (overview || tab === 'Доступ') ? (
+          ) : null}
+          {!history && <Scope data={data} scope={scope} setScope={setScope} />}
+          {!data.all && overview ? (
             <button className="strip" onClick={() => permission('all', true)}>
               Только YouTube <b>Включить все сайты ↗</b>
             </button>
           ) : null}
-          {(overview || tab === 'События' || tab === 'Доступ') && (
+          {(overview || tab === 'События') && (
             <>
               <div className="top">
                 <h2>
-                  {domain ? (
+                  {overview ? (
+                    'Сетевые сбои'
+                  ) : (
                     <>
-                      <Icon
-                        label="Все домены"
-                        onClick={() => {
-                          setSearch('')
-                          setDomain('')
-                        }}
-                      >
+                      <Icon label="Назад к обзору" onClick={() => go('Обзор')}>
                         <ArrowLeft />
                       </Icon>
-                      {domain}
+                      События
                     </>
-                  ) : overview ? (
-                    'Сетевые сбои'
-                  ) : tab === 'Доступ' ? (
-                    'Отказы в доступе'
-                  ) : (
-                    'События'
                   )}
                 </h2>
                 <div className="period">
@@ -638,14 +506,7 @@ function Dashboard({ data, run, notice }) {
                   ))}
                 </div>
               </div>
-              {tab === 'Доступ' ? (
-                <Access
-                  data={data}
-                  start={Date.now() - hours * 3600000}
-                  notice={notice}
-                  SiteIcon={SiteIcon}
-                />
-              ) : overview ? (
+              {overview ? (
                 <>
                   <div className="metrics">
                     <strong>{fmt(stats.failed)}</strong>
@@ -655,30 +516,21 @@ function Dashboard({ data, run, notice }) {
                     <b>{percent(stats.failed, stats.total)}</b>
                   </div>
                   <Chart stats={stats} events={events} hours={hours} key={hours} />
-                  {events.length > 0 && (
-                    <button className="eventLink" onClick={() => go('События')}>
-                      <i />
-                      {names[events[0].label]} · {clock(events[0].time)}
-                      <ArrowUpRight size={13} />
-                    </button>
-                  )}
                 </>
               ) : (
                 <>
-                  <div className="status">
-                    <Radio size={16} />
-                    {data.paused ? 'Сбор приостановлен' : data.profile || 'Профиль V2DPI неизвестен'}
-                  </div>
                   {!events.length && <Empty>За этот период событий нет</Empty>}
                   {events.map((e, i) =>
                     e.requests ? (
-                      <GeminiEvent key={e.time} event={e} notice={notice} />
+                      <GeminiEvent key={e.time} event={e} />
                     ) : (
                       <div className="event" key={i}>
                         <Wifi size={16} />
                         <div>
                           <b>{names[e.label]}</b>
-                          {e.profile && <p>{e.profile}</p>}
+                          <p>
+                            {networkName(data, e.network)} · {profileName(data, e.variant)}
+                          </p>
                         </div>
                         <small>{stamp(e.time)}</small>
                       </div>
@@ -688,237 +540,29 @@ function Dashboard({ data, run, notice }) {
               )}
             </>
           )}
-          {cdn && (
-            <>
-              <div className="top">
-                <h2>Видеосерверы</h2>
-                {data.version && <small title={data.profile}>V2DPI {data.version}</small>}
-              </div>
-              <div className="period sections">
-                {Object.keys(groups).map((k) => (
-                  <button
-                    key={k}
-                    aria-pressed={section === k}
-                    onClick={() => {
-                      setSection(k)
-                      setSearch('')
-                    }}
-                  >
-                    {k} <span>{groups[k].length}</span>
-                  </button>
-                ))}
-              </div>
-              {section === 'Новые' && !!data.unknown && <p>Без известного хоста · {data.unknown}</p>}
-              {section === 'Исключены' &&
-                (data.groups?.length ? (
-                  <details className="policy">
-                    <summary>Исключённые группы · {data.groups.length}</summary>
-                    {data.groups.map((g) => (
-                      <div key={g}>{g}</div>
-                    ))}
-                    {!!data.exceptions.length && <p>Разрешены внутри групп</p>}
-                    {data.exceptions.map((h) => (
-                      <div key={h}>{h}</div>
-                    ))}
-                  </details>
-                ) : (
-                  <p>
-                    {data.version && data.excluded.length
-                      ? 'Именные исключения выбранного профиля V2DPI'
-                      : 'Нет подтверждённых исключений'}
-                  </p>
-                ))}
-              {decisions && (
-                <p className="switchHint">
-                  {data.verified
-                    ? 'Пропуски по правилам профиля · 7 дней, до 200 записей'
-                    : !data.trackProfile
-                      ? 'Для новых записей включите «Профиль V2DPI» в настройках'
-                      : data.paused
-                        ? 'Сбор приостановлен'
-                        : 'Помощник не подтвердил активный профиль V2DPI'}
+
+          {overview &&
+            stats.rows.map((r) => (
+              <Row
+                key={r.name}
+                name={r.name}
+                site={r.site}
+                denied={r.denied}
+                amount={r.total ? fmt(r.failed) : '—'}
+                info={r.total ? percent(r.failed, r.total) : ''}
+              >
+                <SiteDetails row={r} data={data} />
+              </Row>
+            ))}
+          {history &&
+            data.archive.map((r) => (
+              <Row key={r.host} name={r.host} amount={fmt(r.count)} info={r.days + ' дн.'}>
+                <p>
+                  {r.last} · ошибок открытия страниц {r.pages}
                 </p>
-              )}
-            </>
-          )}
-          {(cdn || overview || history) && (
-            <>
-              <div className="tools">
-                <div className="search">
-                  <Search size={14} />
-                  <input
-                    aria-label="Поиск домена"
-                    placeholder="Поиск домена"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
-                </div>
-                {overview && (
-                  <select aria-label="Тип запроса" value={kind} onChange={(e) => setKind(e.target.value)}>
-                    {filters.map((k) => (
-                      <option key={k}>{k}</option>
-                    ))}
-                  </select>
-                )}
-                {cdn && (
-                  <Button
-                    size="sm"
-                    onClick={copyReport}
-                    disabled={!hosts.length}
-                    title="Скопировать отчёт"
-                    aria-label="Скопировать отчёт"
-                  >
-                    <FileText /> Отчёт
-                  </Button>
-                )}
-                <Icon label="Копировать домены" onClick={copy} disabled={!hosts.length}>
-                  <Copy />
-                </Icon>
-              </div>
-              {!rows.length && (
-                <Empty>
-                  {search
-                    ? 'Совпадений нет'
-                    : cdn
-                      ? section === 'Новые'
-                        ? 'Новых эпизодов нет'
-                        : 'Здесь пока пусто'
-                      : events.some((e) => e.requests)
-                        ? 'Сетевых сбоев за период нет'
-                        : 'Сбоев пока нет'}
-                </Empty>
-              )}
-              {rows.map((r) =>
-                decisions ? (
-                  <Row
-                    key={r.key}
-                    name={r.host.replace(/\.googlevideo\.com$/, '')}
-                    site="www.youtube.com"
-                    info={clock(r.time)}
-                    amount={r.target ? r.ms + ' мс' : '—'}
-                  >
-                    <p>
-                      {day(r.time)} · {new Date(r.time).toLocaleTimeString('ru-RU')} · V2DPI {r.version}
-                    </p>
-                    <div>{r.host}</div>
-                    <div>{description(r)}</div>
-                    <code>{r.code}</code>
-                    <div className="probe">
-                      {r.target && <div>{r.target}</div>}
-                      <div>{result(r, Math.max(now, Date.now()))}</div>
-                    </div>
-                  </Row>
-                ) : overview ? (
-                  <Row
-                    key={tab + r.name}
-                    name={r.name}
-                    site={r.site}
-                    amount={fmt(r.failed)}
-                    info={percent(r.failed, r.total)}
-                    onClick={
-                      r.name === 'YouTube'
-                        ? () => {
-                            setDomain(r.name)
-                            setSearch('')
-                          }
-                        : undefined
-                    }
-                  >
-                    <p>
-                      {fmt(r.total)} {requests(r.total)} · {stamp(r.last)}
-                    </p>
-                    <p>
-                      {Object.entries(r.types)
-                        .map(([k, n]) => k + ' ' + fmt(n))
-                        .join(' · ')}
-                    </p>
-                    {r.site && r.site !== r.name && <p>Источник последнего сбоя · {r.site}</p>}
-                    <Codes codes={r.codes} />
-                  </Row>
-                ) : (
-                  <Row
-                    key={tab + section + r.host + (r.archivedAt ?? '')}
-                    name={r.host}
-                    amount={r.total === 0 ? '—' : fmt(r.count ?? r.total)}
-                    info={history ? r.days + ' дн.' : r.lastAt ? day(r.lastAt) : ''}
-                  >
-                    {history ? (
-                      <>
-                        <p>
-                          {r.last} · ошибок открытия страниц {r.pages}
-                        </p>
-                        <Codes codes={r.codes} />
-                      </>
-                    ) : (
-                      <>
-                        {r.archivedAt && <p>В истории с {stamp(r.archivedAt)}</p>}
-                        {r.lastAt ? (
-                          <p>Последний сбой · {stamp(r.lastAt)}</p>
-                        ) : (
-                          <p>
-                            {section === 'Исключены'
-                              ? 'Сбоев не зарегистрировано'
-                              : 'Нет записей о сбоях с известной датой'}
-                          </p>
-                        )}
-                        {r.context && <p>{r.context}</p>}
-                        {Object.entries(labels).map(([k, l]) =>
-                          r[k] ? (
-                            <div key={k}>
-                              {l} · {r[k]}
-                            </div>
-                          ) : null,
-                        )}
-                        {r.retry && (
-                          <div>
-                            Повтор · {r.retry.status} · {stamp(r.retry.at)}
-                          </div>
-                        )}
-                        {r.check && (
-                          <div className="probe">
-                            <div>Сервер · {r.check.result}</div>
-                            <div>YouTube · {r.check.control}</div>
-                            <p>Проверка доступности · {stamp(r.check.at)}</p>
-                          </div>
-                        )}
-                        {section === 'Новые' && (
-                          <div className="rowActions">
-                            {edge.test(r.host) && !!r.lastAt && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={!!checking || data.paused}
-                                onClick={() => check(r.host)}
-                              >
-                                <Activity />
-                                {checking === r.host ? 'Проверяем…' : 'Проверить'}
-                              </Button>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={checking === r.host || r.retry?.status === 'Проверяем…'}
-                              onClick={async () => {
-                                if (
-                                  await run({
-                                    type: 'archiveCDN',
-                                    entries: [{ host: r.host, lastAt: r.lastAt }],
-                                  })
-                                )
-                                  notice('Список обновлён')
-                              }}
-                            >
-                              <Archive />В историю
-                            </Button>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </Row>
-                ),
-              )}
-            </>
-          )}
+                <Codes codes={r.codes} />
+              </Row>
+            ))}
         </>
       )}
     </>
@@ -942,7 +586,7 @@ function App() {
       if (n === request.current) setData(next)
       return true
     } catch {
-      notice(cmd.type.startsWith('import') ? 'Не удалось разобрать сводку' : 'Ошибка чтения журнала')
+      notice('Ошибка чтения журнала')
       return false
     }
   }

@@ -38,6 +38,9 @@ type sample struct {
 	Count   int    `json:"count"`
 	State   string `json:"state,omitempty"`
 	Profile string `json:"profile,omitempty"`
+	Network string `json:"network,omitempty"`
+	Variant string `json:"variant,omitempty"`
+	Service string `json:"service,omitempty"`
 }
 type batch struct {
 	ID     string   `json:"id"`
@@ -48,6 +51,7 @@ type batch struct {
 
 var uuid = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 var domain = regexp.MustCompile(`^[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?$`)
+var opaque = regexp.MustCompile("^[a-f0-9]{16}$")
 var mode = regexp.MustCompile(`^(custom-[a-f0-9]{12}|builtin-(zapret|vless|warp|other)-(zapret|vless|warp|other)|unknown)$`)
 var codes = map[string]*regexp.Regexp{
 	"network": regexp.MustCompile(`^(ok|HTTP_(429|5[0-9]{2})|ERR_[A-Z0-9_]{1,80})$`),
@@ -69,6 +73,11 @@ func (b batch) valid() bool {
 			return false
 		}
 		if r.Host != "" && (len(r.Host) > 253 || !domain.MatchString(r.Host) || r.Kind == "event" || r.Code == "ok") {
+			return false
+		}
+		if (r.Network != "" && !opaque.MatchString(r.Network)) ||
+			(r.Variant != "" && !opaque.MatchString(r.Variant)) ||
+			(r.Service != "" && (r.Kind != "network" || r.Service != "youtube")) {
 			return false
 		}
 		if b.Source == pc {

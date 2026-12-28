@@ -70,3 +70,22 @@ func TestDelivery(t *testing.T) {
 		t.Fatal("cursor")
 	}
 }
+
+func TestContext(t *testing.T) {
+	r := sample{Time: 1, Kind: "network", Code: "ok", Count: 1, Network: "aaaaaaaaaaaaaaaa", Variant: "1234567890abcdef", Service: "youtube"}
+	b := batch{ID: "12345678-1234-4234-8234-123456789abc", Source: pc, Sent: 1, Rows: []sample{r}}
+	if !b.valid() {
+		t.Fatal("valid context")
+	}
+	for _, bad := range []sample{
+		{Network: "private wifi"}, {Variant: "private profile"}, {Service: "private.example"},
+	} {
+		b.Rows[0] = r
+		b.Rows[0].Network = bad.Network
+		b.Rows[0].Variant = bad.Variant
+		b.Rows[0].Service = bad.Service
+		if b.valid() {
+			t.Fatal("unexpected context accepted")
+		}
+	}
+}

@@ -1,3 +1,4 @@
+import { blockKey, contextOf, inScope } from './context.mjs'
 import { blocked, ignoredRequest, localHost } from './traffic.mjs'
 
 export const STEP = 15 * 60_000
@@ -18,6 +19,10 @@ const types = new Map(
     font: 'Шрифты',
   }),
 )
+
+export function methodOf(d) {
+  return /^(GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS|CONNECT|TRACE)$/.test(d.method) ? d.method : ''
+}
 
 export function classify(d, responseStatus) {
   if (!Number.isInteger(d.tabId) || d.tabId < 0 || d.fromCache || d.incognito) return
@@ -51,16 +56,21 @@ export function classify(d, responseStatus) {
   return {
     host,
     site,
-    time: d.timeStamp,
+    time: Math.round(d.timeStamp),
+    method: methodOf(d),
+    status: code || status,
     kind: media ? 'Медиа' : (types.get(d.type) ?? 'Прочее'),
     code,
     change: changes.has(code),
   }
 }
 
-export function add(block, { host, site, time, kind, code }) {
+export function add(block, { host, site, time, kind, code, method }) {
   // Prefix keys so even single-label hostnames cannot shadow object properties.
-  const row = (block['@' + host] ??= { total: 0, failed: 0, last: 0, types: {}, codes: {} })
+  // Keep the destination for each request while counting successes and
+  // denials under the same initiating site. Old @host keys stay readable.
+  const source = site && group(site) !== group(host) ? '|' + site : ''
+  const row = (block['@' + host + source] ??= { total: 0, failed: 0, last: 0, types: {}, codes: {} })
   const pair = (row.types[kind] ??= [0, 0])
   pair[0]++
   row.total++
@@ -70,6 +80,10 @@ export function add(block, { host, site, time, kind, code }) {
     pair[1]++
     row.last = Math.max(row.last, time)
     row.codes[code] = (row.codes[code] ?? 0) + 1
+    if (method) {
+      const methods = ((row.methods ??= {})[code] ??= {})
+      methods[method] = (methods[method] ?? 0) + 1
+    }
     const byKind = ((row.byType ??= {})[kind] ??= {})
     byKind[code] = (byKind[code] ?? 0) + 1
     const last = (row.lastByType ??= {})
@@ -84,7 +98,103 @@ export function group(host) {
     ? 'YouTube'
     : host
 }
-export function summarize(blocks, now, hours, filter = 'Все', domain = '') {
+// HTTP denials are captured at headers, separately from transport completions.
+// A denial detected in a 2xx document changes that page's outcome, not the
+// number of requests. A 429/5xx document was already a failed request.
+function withAccess(blocks, access) {
+  if (!access?.length) return blocks
+  const result = { ...blocks }
+  for (const entry of access) {
+    const { network = 'unknown', variant = 'unknown', time, site, status, count = 1 } = entry
+    const key = blockKey(bucket(time), { network, variant })
+    if (result[key] === blocks[key]) result[key] = { ...blocks[key] }
+    const block = result[key]
+    const host = '@' + site
+    if (block[host] === blocks[key]?.[host]) {
+      const original = block[host] ?? { total: 0, failed: 0, last: 0, types: {}, codes: {} }
+      const [pages = 0, failed = 0] = original.types['Страницы'] ?? []
+      block[host] = {
+        ...original,
+        denials: [],
+        available: pages - failed,
+        pageFailures: { ...original.byType?.['Страницы'] },
+      }
+    }
+    const row = block[host]
+    const page = entry.scope === 'page'
+    const ok = page && status >= 200 && status < 400
+    const code = 'HTTP_' + status
+    const bad = page && (status === 429 || (status >= 500 && status < 600))
+    const matched = ok
+      ? Math.min(count, row.available)
+      : bad
+        ? Math.min(count, row.pageFailures[code] || 0)
+        : 0
+    if (ok) row.available -= matched
+    if (bad) row.pageFailures[code] = (row.pageFailures[code] || 0) - matched
+    row.total += count - matched
+    row.failed += count - (bad ? matched : 0)
+    row.last = Math.max(row.last, time)
+    row.denied = (row.denied || 0) + count
+    row.denials.push({ entry, matched: bad ? matched : 0 })
+  }
+  return result
+}
+
+// The per-code totals predate method counters. Keep any unclassified remainder
+// under an unknown method instead of assigning the last observed method to it.
+function collectFailures(groups, host, data) {
+  function record(target, method, code, reason, count) {
+    if (!count) return
+    const key = [target, method, code, reason].join('|')
+    const group = groups.get(key) ?? { host: target, method, code, reason, count: 0 }
+    group.count += count
+    groups.set(key, group)
+  }
+  const counts = {}
+  for (const [code, total] of Object.entries(data.codes)) {
+    const methods = { ...data.methods?.[code] }
+    let unknown = total - Object.values(methods).reduce((sum, n) => sum + n, 0)
+    for (const [, method, status] of data.errors ?? []) {
+      if (!unknown || !method || status !== code) continue
+      methods[method] = (methods[method] || 0) + 1
+      unknown--
+    }
+    if (unknown) methods[''] = unknown
+    counts[code] = methods
+  }
+  for (const { entry, matched } of data.denials ?? []) {
+    const code = entry.status ? 'HTTP_' + entry.status : ''
+    const method = entry.method || ''
+    // A 429/5xx with a denial banner is one failure. Move the matched count
+    // to the more specific reason without changing the denominator.
+    let remaining = matched
+    const methods = counts[code]
+    if (remaining && methods) {
+      for (const key of new Set([method, '', ...Object.keys(methods)])) {
+        if (!methods[key]) continue
+        const n = Math.min(remaining, methods[key])
+        methods[key] -= n
+        remaining -= n
+        if (!remaining) break
+      }
+    }
+    let count = entry.count ?? 1
+    if (!method && entry.samples) {
+      for (const [, sampledMethod] of entry.samples) {
+        if (!sampledMethod || !count) continue
+        record(entry.target, sampledMethod, code, entry.kind, 1)
+        count--
+      }
+    }
+    record(entry.target, method, code, entry.kind, count)
+  }
+  for (const [code, methods] of Object.entries(counts)) {
+    for (const [method, count] of Object.entries(methods)) record(host, method, code, '', count)
+  }
+}
+
+export function summarize(blocks, now, hours, filter = 'Все', domain = '', scope = {}) {
   const size = hours === 24 ? 4 * STEP : hours === 168 ? 24 * 4 * STEP : STEP
   const length = (hours * 3600000) / size
   const end =
@@ -94,25 +204,48 @@ export function summarize(blocks, now, hours, filter = 'Все', domain = '') {
   const start = end - length * size
   const points = Array.from({ length }, (_, i) => ({ time: start + i * size, total: 0, failed: 0 }))
   const rows = new Map()
-  for (const [key, block] of Object.entries(blocks)) {
-    const time = Number(key.slice(1))
-    if (!key.startsWith('b') || !(time >= start && time < end)) continue
+  const source = filter === 'Все' ? withAccess(blocks, scope.access) : blocks
+  for (const [key, block] of Object.entries(source)) {
+    const context = contextOf(key)
+    if (!context || !inScope(context, scope)) continue
+    const { time, network, variant } = context
+    if (!(time >= start && time < end)) continue
     const point = points[Math.floor((time - start) / size)]
     for (const [label, data] of Object.entries(block)) {
-      const host = label.slice(1),
-        name = domain ? host : group(host)
-      if (domain && group(host) !== domain) continue
+      const [host, site = host] = label.slice(1).split('|')
+      const name = domain ? host : group(site)
+      if (domain && group(site) !== domain) continue
       const [n, f] = filter === 'Все' ? [data.total, data.failed] : (data.types[filter] ?? [0, 0])
       if (!n) continue
       point.total += n
       point.failed += f
       if (!rows.has(name))
-        rows.set(name, { name, total: 0, failed: 0, last: 0, codes: {}, types: {}, hosts: new Set() })
+        rows.set(name, {
+          name,
+          total: 0,
+          failed: 0,
+          last: 0,
+          codes: {},
+          types: {},
+          hosts: new Set(),
+          comparisons: new Map(),
+          failures: new Map(),
+          denied: 0,
+        })
       const row = rows.get(name)
       row.total += n
       row.failed += f
-      if (!f) continue
       row.hosts.add(host)
+      const id = network + ':' + variant
+      const pair = row.comparisons.get(id) ?? { network, variant, total: 0, failed: 0 }
+      pair.total += n
+      pair.failed += f
+      row.comparisons.set(id, pair)
+      if (filter === 'Все') {
+        row.denied += data.denied || 0
+        if (f) collectFailures(row.failures, host, data)
+      }
+      if (!f) continue
       if (data.site && data.last >= row.last) row.site = data.site
       row.last = Math.max(row.last, filter === 'Все' ? data.last : (data.lastByType?.[filter] ?? 0))
       for (const [code, count] of Object.entries(
@@ -124,6 +257,16 @@ export function summarize(blocks, now, hours, filter = 'Все', domain = '') {
           row.types[type] = (row.types[type] ?? 0) + pair[1]
     }
   }
+  for (const row of rows.values()) {
+    row.failures = [...row.failures.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.host.localeCompare(b.host) ||
+        a.code.localeCompare(b.code) ||
+        a.method.localeCompare(b.method) ||
+        a.reason.localeCompare(b.reason),
+    )
+  }
   return {
     points,
     start,
@@ -131,48 +274,10 @@ export function summarize(blocks, now, hours, filter = 'Все', domain = '') {
     size,
     total: points.reduce((s, p) => s + p.total, 0),
     failed: points.reduce((s, p) => s + p.failed, 0),
-    rows: [...rows.values()].filter((r) => r.failed).sort((a, b) => b.failed - a.failed || b.last - a.last),
+    rows: [...rows.values()]
+      .filter((r) => r.failed > 0)
+      .sort(
+        (a, b) => b.failed - a.failed || b.last - a.last || b.total - a.total || a.name.localeCompare(b.name),
+      ),
   }
-}
-
-// Old exports have no success counts or per-request timestamps. Keep them separate.
-export function parseArchive(text) {
-  if (typeof text !== 'string' || text.length > 200000) throw Error('Размер файла')
-  const rows = []
-  for (const [, host, count, days, pages, last, values] of text
-    .replaceAll('\r', '')
-    .matchAll(
-      /^([a-z0-9._:[\]-]+) · (\d+) сб\.\n(\d+) дн\. · (\d+) ошибок открытия страницы · ([\d., :]+) · (.+)$/gim,
-    )) {
-    const codes = {}
-    for (const [, code, n] of values.matchAll(/((?:ERR_[A-Z_0-9]+|HTTP_\d{3})) ×(\d+)/g))
-      codes[code] = Number(n)
-    if (Object.values(codes).reduce((a, b) => a + b, 0) !== Number(count)) throw Error('Счётчик')
-    rows.push({ host, count: +count, days: +days, pages: +pages, last, codes })
-  }
-  if (!rows.length || rows.length > 1000) throw Error('Формат')
-  return rows
-}
-
-export function parseCDN(text) {
-  if (typeof text !== 'string' || text.length > 200000) throw Error('Размер файла')
-  const rows = {}
-  const labels = { Сеть: 'network', 'HTTP 5xx': 'server', 'Ответ ≥ 3 с': 'slow', Буферизация: 'buffering' }
-  const pattern =
-    /^([a-z0-9.-]+\.googlevideo\.com)\s+×(\d+)\s+(.+?)\s+(\d\d)\.(\d\d)\.(\d{4}), (\d\d):(\d\d):(\d\d)$/gim
-  for (const [, host, count, details, d, m, y, h, min, s] of text.replaceAll('\r', '').matchAll(pattern)) {
-    const row = {
-      network: 0,
-      server: 0,
-      slow: 0,
-      buffering: 0,
-      lastAt: new Date(+y, m - 1, +d, +h, +min, +s).getTime(),
-    }
-    for (const [, label, n] of details.matchAll(/(Сеть|HTTP 5xx|Ответ ≥ 3 с|Буферизация) · (\d+)/g))
-      row[labels[label]] = Number(n)
-    if (row.network + row.server + row.slow + row.buffering !== Number(count)) throw Error('Счётчик')
-    rows[host] = row
-  }
-  if (!Object.keys(rows).length) throw Error('Формат')
-  return rows
 }

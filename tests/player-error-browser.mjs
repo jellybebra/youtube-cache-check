@@ -25,8 +25,7 @@ try {
   await panel.goto(worker.url().replace('worker.mjs', 'popup.html'))
   const settings = async (prefs) => {
     for (const [name, value] of Object.entries(prefs)) {
-      const type = name === 'paused' ? 'pause' : name
-      const result = await panel.evaluate((cmd) => chrome.runtime.sendMessage(cmd), { type, value })
+      const result = await panel.evaluate((cmd) => chrome.runtime.sendMessage(cmd), { type: name, value })
       assert.equal(result[name], value)
     }
   }
@@ -113,13 +112,11 @@ try {
   await absent()
   await settings({ assist: true })
   await absent()
-  for (const pref of [{ assist: false }, { assist: true, paused: true }]) {
-    await settings(pref)
-    await start()
-    await fail()
-    await absent()
-  }
-  await settings({ paused: false })
+  await settings({ assist: false })
+  await start()
+  await fail()
+  await absent()
+  await settings({ assist: true })
   await absent()
   if (process.env.JOURNAL_SHOTS) {
     await panel.setViewportSize({ width: 456, height: 700 })

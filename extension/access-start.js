@@ -1,2 +1,2 @@
-// Only scan the initial state on a new navigation, not when resuming a paused tab.
+// Only scan the initial state on a new navigation, not during subsequent updates.
 globalThis.journalAccess?.scan()

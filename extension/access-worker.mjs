@@ -1,5 +1,5 @@
 import { aggregateAccess, denial, noticeKind, webHost } from './access.mjs'
-import { origins } from './journal.mjs'
+import { methodOf, origins } from './journal.mjs'
 
 const pages = new Map()
 let enabled = false,
@@ -9,14 +9,19 @@ let enabled = false,
 const id = 'journal-access'
 let uploader
 let diagnostics = []
-export function wireAccess(enqueue, sync) {
+export function wireAccess(enqueue, sync, current) {
   uploader = sync
   function record(row, replace) {
+    if (!row.network) Object.assign(row, current())
     if (replace) {
       const old = rows.findLast(
         (r) =>
+          r.network === replace.network &&
+          r.variant === replace.variant &&
           r.site === replace.site &&
           r.scope === replace.scope &&
+          r.target === replace.target &&
+          r.method === replace.method &&
           r.kind === replace.kind &&
           r.status === replace.status &&
           r.time >= replace.time &&
@@ -38,10 +43,12 @@ export function wireAccess(enqueue, sync) {
       const row = denial(d)
       if (d.incognito || d.tabId < 0 || (!row && d.type !== 'main_frame')) return
       const site = webHost(d.url)
+      const method = methodOf(d)
+      if (row) row.method = method
       enqueue(() => {
-        if (!enabled) return
+        if (!enabled && !row) return
         if (d.type === 'main_frame') {
-          pages.set(d.tabId, { site, status: d.statusCode, row })
+          pages.set(d.tabId, { site, status: d.statusCode, row, method, id: d.requestId })
           if (pages.size > 400) pages.delete(pages.keys().next().value)
         }
         if (row) record(row)
@@ -57,26 +64,42 @@ export function wireAccess(enqueue, sync) {
     enqueue(() => {
       if (!enabled) return
       const tab = sender.tab.id
-      const current = pages.get(tab)
-      const page = current?.site === site ? current : { site }
+      const observed = pages.get(tab)
+      const page = observed?.site === site ? observed : { site }
       const now = Date.now()
       const prev = page.row
-      if (page.doc === sender.documentId && prev?.kind === cmd.kind && now - prev.time < 5000) return
+      if (prev && page.doc === sender.documentId && prev.kind === cmd.kind) return
+      const time = prev?.time ?? page.completion?.time ?? now
       const row = {
-        time: now,
+        ...page.completion,
+        time,
+        noticed: now,
+        method: page.method || '',
         site,
         target: site,
         scope: 'page',
         status: page.status || null,
         kind: cmd.kind,
       }
-      const enrich =
-        prev && (page.doc === undefined || (page.doc === sender.documentId && now - prev.time < 1800))
+      const enrich = prev && (page.doc === undefined || page.doc === sender.documentId)
+      if (enrich) Object.assign(row, { network: prev.network, variant: prev.variant })
       if (enrich && ['cf1009', 'cf1020'].includes(prev.kind)) row.kind = prev.kind
       record(row, enrich ? prev : null)
       pages.set(tab, { ...page, row, doc: sender.documentId })
     })
   })
+  // Match a document notice to the completion even if the content script ran first.
+  return (tab, id, event) => {
+    const page = pages.get(tab)
+    if (!page || page.id !== id || page.site !== event.host) return
+    const { time, network, variant } = event
+    page.completion = { time, network, variant }
+    if (page.row && page.row.noticed) {
+      const replacement = { ...page.row, ...page.completion }
+      record(replacement, page.row)
+      page.row = replacement
+    }
+  }
 }
 export async function flushAccess() {
   clearTimeout(timer)

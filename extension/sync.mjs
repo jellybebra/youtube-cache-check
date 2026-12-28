@@ -1,3 +1,5 @@
+import { opaque } from './context.mjs'
+import { group } from './journal.mjs'
 // No archive reads or backfill. Only the worker can open the private configuration.
 const hostPattern = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/
 const codes = {
@@ -62,9 +64,17 @@ function transaction(db, stores, run) {
 export function aggregate(rows) {
   const groups = new Map()
   for (const row of rows) {
-    const key = [Math.floor(row.time / 300000), row.kind, row.code, row.host, row.state, row.profile].join(
-      '|',
-    )
+    const key = [
+      Math.floor(row.time / 300000),
+      row.kind,
+      row.code,
+      row.host,
+      row.state,
+      row.profile,
+      row.network,
+      row.variant,
+      row.service,
+    ].join('|')
     const old = groups.get(key)
     if (row.count < 0) groups.set(Symbol(), row)
     else if (!old) groups.set(key, { ...row })
@@ -76,7 +86,7 @@ export function aggregate(rows) {
   return [...groups.values()]
 }
 
-export function createSync(local) {
+export function createSync(local, current = () => ({})) {
   let db,
     config,
     active,
@@ -96,8 +106,14 @@ export function createSync(local) {
       /* No local configuration on ordinary installations. */
     }
   }
-  function row(kind, code, host, time, count = 1) {
-    if (config) return project(kind, code, host, time, count, config.source === 'mac-v2dpi' ? device : null)
+  function row(kind, code, host, time, count = 1, scope = current()) {
+    if (!config) return
+    const result = project(kind, code, host, time, count, config.source === 'mac-v2dpi' ? device : null)
+    if (!result) return
+    if (opaque(scope.network)) result.network = scope.network
+    if (opaque(scope.variant)) result.variant = scope.variant
+    if (kind === 'network' && group(host) === 'YouTube') result.service = 'youtube'
+    return result
   }
   async function append(rows) {
     if (!db) return
@@ -105,7 +121,14 @@ export function createSync(local) {
     if (chunk.length) await transaction(db, ['active'], (store) => store.add(chunk))
   }
   function access(item, count) {
-    return row('access', [item.scope, item.kind, item.status || 0].join('-'), item.target, item.time, count)
+    return row(
+      'access',
+      [item.scope, item.kind, item.status || 0].join('-'),
+      item.target,
+      item.time,
+      count,
+      item,
+    )
   }
   async function seal() {
     if (!config) return
@@ -148,6 +171,21 @@ export function createSync(local) {
           body: JSON.stringify(item.batch),
           signal: controller.signal,
         })
+        // Older readers reject new fields before insertion. Persist the exact legacy
+        // payload before retrying so a lost receipt cannot cause a UUID conflict.
+        if (
+          res.status === 400 &&
+          epoch === revision &&
+          item.batch.rows.some((r) => r.network || r.variant || r.service)
+        ) {
+          for (const r of item.batch.rows) {
+            delete r.network
+            delete r.variant
+            delete r.service
+          }
+          await transaction(db, ['queue'], (store) => store.put(item.batch, item.key))
+          continue
+        }
         if (res.status !== 204 || res.headers.get('X-Netlog-Id') !== item.batch.id) throw Error()
         if (epoch !== revision) return
         await transaction(db, ['queue'], (store) => store.delete(item.key))

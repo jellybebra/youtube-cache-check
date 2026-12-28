@@ -1,10 +1,20 @@
+import {
+  blockKey,
+  blockPattern,
+  contextOf,
+  cudySnapshot,
+  newId,
+  opaque,
+  profileFrom,
+  unknown as missing,
+} from './context.mjs'
 import { policy, observe, recent, update, expectedProbe } from './switches.mjs'
 import { createSync } from './sync.mjs'
 import { wireAccess, loadAccess, flushAccess, updateAccess, clearAccess } from './access-worker.mjs'
 import { geminiUrls, nearby, sampleGoogle, validNotice } from './gemini.mjs'
-import { pickEdge, edge, combine, probe } from './recovery.mjs'
+import { pickEdge, combine } from './recovery.mjs'
 import { wire, handle, offer, stopAll, recover } from './attempts.mjs'
-import { add, bucket, classify, origins, parseArchive, parseCDN, WEEK } from './journal.mjs'
+import { add, bucket, classify, origins, WEEK } from './journal.mjs'
 import { apply, buffering, empty, expire, record, sample, SLOW_MS, suspects } from './monitor.mjs'
 
 // A single writer orders lifecycle events, snapshots and clears across tabs.
@@ -16,20 +26,35 @@ function enqueue(operation) {
 }
 
 const { session, local } = chrome.storage
-let paused = false
 let profile = '',
   version = '',
   excluded = policy(),
   generation = 0,
   assist = true
 wire(enqueue)
-const sync = createSync(local)
-wireAccess(enqueue, sync)
+const sync = createSync(local, current)
+let networks = {},
+  profiles = {},
+  manual = '',
+  detected = '',
+  nativeVariant = missing
+function current() {
+  const network = detected || manual || missing
+  const cudy = networks[network]?.cudy
+  const variant = opaque(nativeVariant)
+    ? nativeVariant
+    : cudy || (sync.source === 'pc-cudy' ? 'cudy' : nativeVariant)
+  return { network, variant }
+}
+const pageCompleted = wireAccess(enqueue, sync, current)
 enqueue(async () => {
-  const prefs = await local.get(['paused', 'assist'])
-  paused = !!prefs.paused
+  const prefs = await local.get(['paused', 'assist', 'networks', 'profiles', 'manual'])
+  if (prefs.paused !== undefined) await local.remove('paused')
+  networks = prefs.networks ?? {}
+  profiles = prefs.profiles ?? {}
+  manual = prefs.manual ?? ''
   assist = prefs.assist !== false
-  if (paused || !assist) await stopAll()
+  if (!assist) await stopAll()
   else await recover()
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   await sync.init()
@@ -77,8 +102,14 @@ async function save(monitor, episodes) {
     else {
       record(journal, episode)
       const row = journal[episode.host]
-      if (row && !profile && !version) delete row.context
-      else if (row) row.context = [version && 'V2DPI ' + version, profile].filter(Boolean).join(' · ')
+      if (row) {
+        const { network, variant } = current()
+        const info = profiles[variant]
+        const label = info?.cudy ? 'Cudy ' + info.version + ' · ' + variant.slice(0, 6) : profile
+        const caption = [networks[network]?.name, label].filter(Boolean).join(' · ')
+        if (caption) row.context = caption
+        else delete row.context
+      }
     }
   }
   await local.set({ journal, unknown: missing })
@@ -91,7 +122,6 @@ async function save(monitor, episodes) {
 }
 
 async function checkPending() {
-  if (paused) return
   const monitor = await read()
   const episodes = expire(monitor, Date.now())
   if (episodes.length) await save(monitor, episodes)
@@ -120,10 +150,10 @@ for (const [name, stage] of Object.entries({
 // Process the media error and the general request in one queue operation so
 // a verified skip is never double counted in the overview or sync.
 async function media(event) {
-  if (paused) return
   const monitor = await read()
   const action = observe(monitor, event, excluded, generation)
   if (action) {
+    if (action.skip) Object.assign(action.skip, current())
     const { switches = [] } = await local.get('switches')
     await local.set({ switches: update(switches, action, version, Date.now()) })
   }
@@ -143,7 +173,7 @@ function resetGoogle() {
 async function googlePermission() {
   googleEnabled = await chrome.permissions.contains({ origins })
   if (!googleEnabled) resetGoogle()
-  await updateAccess(!paused && googleEnabled)
+  await updateAccess(googleEnabled)
 }
 enqueue(googlePermission)
 chrome.permissions.onAdded.addListener(() => enqueue(googlePermission))
@@ -152,7 +182,7 @@ function googleStatus(d) {
   const item = sampleGoogle(d)
   if (!item) return
   enqueue(async () => {
-    if (paused || !googleEnabled) return
+    if (!googleEnabled) return
     googleSamples = googleSamples.filter((s) => s.time >= item.time - 20000).slice(-127)
     googleSamples.push(item)
     clearTimeout(googleTimer)
@@ -166,14 +196,18 @@ for (const name of ['onHeadersReceived', 'onErrorOccurred'])
 
 let previousNotice
 async function googleEvent(label, sender) {
-  if (paused || !googleEnabled) return
+  if (!googleEnabled) return
   const time = Date.now()
   const { events = [] } = await local.get('events')
   const last = events.at(-1)
   const merge =
-    previousNotice?.doc === sender.documentId && last?.time === previousNotice.time && time - last.time < 2500
+    previousNotice?.doc === sender.documentId &&
+    last?.time === previousNotice.time &&
+    last.network === current().network &&
+    last.variant === current().variant &&
+    time - last.time < 2500
   if (merge && (label === 'geminiTransport' || last.label === 'geminiRegion')) label = last.label
-  const entry = { time, label, requests: nearby(googleSamples, sender, time) }
+  const entry = { ...current(), time, label, requests: nearby(googleSamples, sender, time) }
   if (merge) events.pop()
   events.push(entry)
   previousNotice = { doc: sender.documentId, time }
@@ -184,17 +218,21 @@ async function googleEvent(label, sender) {
 // Keep storage restricted to trusted contexts. Only the on/off bit is needed in the player.
 async function updatePlayerAssist() {
   const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' })
-  await Promise.all(tabs.map(tab =>
-    chrome.tabs.sendMessage(tab.id, { type: 'assistState', enabled: !paused && assist }, { frameId: 0 })
-      .catch(() => {}) // The tab may be navigating or predate this extension.
-  ))
+  await Promise.all(
+    tabs.map(
+      (tab) =>
+        chrome.tabs
+          .sendMessage(tab.id, { type: 'assistState', enabled: assist }, { frameId: 0 })
+          .catch(() => {}), // The tab may be navigating or predate this extension.
+    ),
+  )
 }
 
 chrome.runtime.onMessage.addListener((command, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return
   if (command?.type === 'assistState') {
     if (sender.frameId !== 0 || !sender.url?.startsWith('https://www.youtube.com/')) return
-    enqueue(() => !paused && assist).then(reply, () => reply(false))
+    enqueue(() => assist).then(reply, () => reply(false))
     return true
   }
   if (command?.type === 'gemini') {
@@ -207,7 +245,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
   }
   if (command?.type === 'access') return
   if (sender.tab && ['retry', 'resume', 'verdict', 'cancelRetry'].includes(command?.type)) {
-    enqueue(() => !paused && assist && handle(command, sender, excluded)).then(reply, () => reply(false))
+    enqueue(() => assist && handle(command, sender, excluded)).then(reply, () => reply(false))
     return true
   }
   if (command?.type === 'buffering' || command?.type === 'hint') {
@@ -216,7 +254,6 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     if (!(tab >= 0) || !Number.isFinite(start) || !Number.isFinite(time) || time - start < 4000) return
     enqueue(async () => {
       const monitor = await read()
-      if (paused) return
       const stall = {
         tab,
         frame: sender.frameId,
@@ -231,29 +268,6 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     return true
   }
   if (sender.url?.split('?')[0] !== chrome.runtime.getURL('popup.html')) return
-  if (command.type === 'check') {
-    // Network probes must not hold up the webRequest event queue.
-    const host = command.host
-    enqueue(async () => {
-      const { journal = {}, previousCDN = {} } = await local.get(['journal', 'previousCDN'])
-      const row = combine(journal, previousCDN)[host]
-      return !paused && edge.test(host) && !excluded.includes(host) && row?.lastAt
-    })
-      .then(async (lastAt) => {
-        if (!lastAt) return false
-        const [result, control] = await Promise.all([probe(host), probe('www.youtube.com')])
-        return enqueue(async () => {
-          const { journal = {}, previousCDN = {} } = await local.get(['journal', 'previousCDN'])
-          if (paused || combine(structuredClone(journal), previousCDN)[host]?.lastAt !== lastAt) return false
-          journal[host] ??= { network: 0, server: 0, slow: 0 }
-          journal[host].check = { result, control, at: Date.now() }
-          await local.set({ journal })
-          return true
-        })
-      })
-      .then(reply, () => reply(false))
-    return true
-  }
   enqueue(async () => {
     await flush()
     await flushAccess()
@@ -264,27 +278,6 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         await updatePlayerAssist()
         if (!assist) await stopAll()
         break
-      case 'archiveCDN': {
-        const {
-          journal = {},
-          previousCDN = {},
-          past = [],
-        } = await local.get(['journal', 'previousCDN', 'past'])
-        const merged = combine(structuredClone(journal), previousCDN)
-        const monitor = await read()
-        for (const { host, lastAt } of command.entries) {
-          const row = merged[host]
-          if (!row || row.lastAt !== lastAt || row.retry?.status === 'Проверяем…') continue
-          past.unshift({ ...row, host, archivedAt: Date.now() })
-          delete journal[host]
-          delete previousCDN[host]
-          monitor.pending = monitor.pending.filter((r) => r.host !== host)
-          monitor.evidence = monitor.evidence.filter((r) => r.host !== host)
-        }
-        await local.set({ journal, previousCDN, past: past.slice(0, 1000) })
-        await session.set({ monitor })
-        break
-      }
       case 'clear':
         responses.clear()
         await sync.clear()
@@ -296,7 +289,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
         await local.remove(
           (await keys()).filter(
             (k) =>
-              /^b\d+$/.test(k) ||
+              blockPattern.test(k) ||
               [
                 'journal',
                 'unknown',
@@ -311,29 +304,37 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
               ].includes(k),
           ),
         )
+        await prune()
         break
-      case 'pause':
-        responses.clear()
-        resetGoogle()
-        paused = !!command.value
-        if (paused) sync.stop()
-        await local.set({ paused })
-        await updatePlayerAssist()
-        await updateAccess(!paused && googleEnabled, true)
-        if (paused) await stopAll()
-        clearTimeout(timer)
-        await session.set({ monitor: { ...empty(), clearedAt: Date.now() } })
-        await connect()
+      case 'network': {
+        if (command.network !== current().network) throw Error()
+        const name = command.name?.trim().slice(0, 40)
+        if (detected && Object.entries(networks).some(([id, item]) => id !== detected && item.name === name))
+          throw Error()
+        if (detected) {
+          if (!name) throw Error()
+          networks[detected].name = name
+        } else {
+          manual = name ? Object.keys(networks).find((id) => networks[id].name === name) || newId() : ''
+          if (manual) networks[manual] ??= { name }
+        }
+        await local.set({ networks, manual })
         break
+      }
+      case 'cudy': {
+        const network = current().network
+        if (command.network !== network || !networks[network] || excluded.verified) throw Error()
+        if (command.text) {
+          const info = await cudySnapshot(command.text)
+          profiles[info.id] = info
+          networks[network].cudy = info.id
+        } else delete networks[network].cudy
+        await local.set({ profiles, networks })
+        break
+      }
       case 'profile':
         await local.set({ trackProfile: !!command.value })
         await connect()
-        break
-      case 'import':
-        await local.set({ archive: parseArchive(command.text) })
-        break
-      case 'importCDN':
-        await local.set({ previousCDN: parseCDN(command.text) })
         break
       case 'list':
         break
@@ -362,7 +363,10 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
     for (const host of Object.keys(journal)) if (excluded.includes(host)) visible.add(host)
     for (const { host } of decisions) if (excluded.includes(host)) visible.add(host)
     return {
-      paused,
+      current: current(),
+      networks,
+      profiles,
+      detected: !!detected,
       assist,
       version,
       excluded: [...visible],
@@ -378,7 +382,7 @@ chrome.runtime.onMessage.addListener((command, sender, reply) => {
       events,
       access,
       archive: archive.length ? archive : legacyRows(rows),
-      blocks: Object.fromEntries(Object.entries(blocks).filter(([k]) => /^b\d+$/.test(k))),
+      blocks: Object.fromEntries(Object.entries(blocks).filter(([k]) => blockPattern.test(k))),
       rows: suspects(journal),
       unknown,
       all: await chrome.permissions.contains({ origins }),
@@ -407,9 +411,22 @@ function legacyRows(rows) {
 
 const keys = async () => (local.getKeys ? local.getKeys() : Object.keys(await local.get(null)))
 async function prune() {
-  const expired = (await keys()).filter((k) => /^b\d+$/.test(k) && +k.slice(1) < bucket(Date.now() - WEEK))
+  const expired = (await keys()).filter(
+    (k) => blockPattern.test(k) && contextOf(k).time < bucket(Date.now() - WEEK),
+  )
   if (expired.length) await local.remove(expired)
   const { events = [], switches = [] } = await local.get(['events', 'switches'])
+  const keep = new Set([nativeVariant, ...Object.values(networks).map((n) => n.cudy)])
+  for (const k of await keys()) {
+    const part = contextOf(k)
+    if (part) keep.add(part.variant)
+  }
+  const { access = [] } = await local.get('access')
+  for (const item of [...access, ...events, ...switches]) keep.add(item.variant)
+  if (Object.keys(profiles).some((id) => !keep.has(id))) {
+    profiles = Object.fromEntries(Object.entries(profiles).filter(([id]) => keep.has(id)))
+    await local.set({ profiles })
+  }
   const valid = recent(switches, Date.now())
   if (valid.length !== switches.length) await local.set({ switches: valid })
   const kept = events.filter((e) => e.time >= Date.now() - WEEK)
@@ -425,16 +442,16 @@ async function flush() {
   if (!pending.length) return
   const batch = pending
   pending = []
-  const ids = [...new Set(batch.map((e) => 'b' + bucket(e.time)))]
+  const ids = [...new Set(batch.map((e) => blockKey(bucket(e.time), e)))]
   const blocks = await local.get(ids)
   for (const event of batch) {
-    const key = 'b' + bucket(event.time)
+    const key = blockKey(bucket(event.time), event)
     add((blocks[key] ??= {}), event)
   }
   // Stay below the local quota without requesting unlimited storage.
   if ((await local.getBytesInUse(null)) > 8_000_000) {
     const oldest = (await keys())
-      .filter((k) => /^b\d+$/.test(k) && !ids.includes(k))
+      .filter((k) => blockPattern.test(k) && !ids.includes(k))
       .sort()
       .slice(0, 32)
     if (oldest.length) await local.remove(oldest)
@@ -446,7 +463,7 @@ async function flush() {
 const responses = new Map()
 chrome.webRequest.onHeadersReceived.addListener(
   (d) => {
-    if (paused || d.tabId < 0 || d.incognito || d.type === 'main_frame') return
+    if (d.tabId < 0 || d.incognito) return
     responses.set(d.requestId, d.statusCode)
     if (responses.size > 2048) responses.delete(responses.keys().next().value)
   },
@@ -461,6 +478,7 @@ chrome.webRequest.onBeforeRedirect.addListener(
 function capture(d) {
   const status = responses.get(d.requestId)
   responses.delete(d.requestId)
+  if (status === 403 || status === 451 || (d.type === 'main_frame' && status === 401)) return
   const event = classify(d, status)
   const error = d.error && !d.incognito && d.url.includes('/videoplayback') && sample('error', d)
   if (!event && !error) return
@@ -468,9 +486,10 @@ function capture(d) {
   if (refusal && expectedProbe(d, excluded)) return
   if (error && refusal && !new URL(d.url).port) error.refusal = d.error.slice(5)
   enqueue(async () => {
-    if (paused) return
     if (error && (await media(error))) return
     if (!event) return
+    Object.assign(event, current())
+    if (d.type === 'main_frame') pageCompleted(d.tabId, d.requestId, event)
     event.diagnostic = sync.row('network', event.code || 'ok', event.host, event.time)
     pending.push(event)
     flushTimer ??= setTimeout(() => enqueue(flush), 500)
@@ -481,12 +500,22 @@ for (const name of ['onCompleted', 'onErrorOccurred'])
   chrome.webRequest[name].addListener(capture, { urls: origins })
 
 async function marker(label) {
-  if (paused) return
   const time = Date.now()
   const { events = [] } = await local.get('events')
-  if (events.slice(-8).some((e) => e.label === label && e.profile === profile && time - e.time < 10000))
+  if (
+    events
+      .slice(-8)
+      .some(
+        (e) =>
+          e.label === label &&
+          e.profile === profile &&
+          e.network === current().network &&
+          e.variant === current().variant &&
+          time - e.time < 10000,
+      )
+  )
     return
-  events.push({ time, label, profile })
+  events.push({ ...current(), time, label, profile })
   await sync.append([sync.row('event', label, null, time)])
   await local.set({ events: events.slice(-500) })
 }
@@ -496,10 +525,12 @@ let port
 let connectionError = ''
 async function connect() {
   const enabled = (await local.get('trackProfile')).trackProfile
-  if (paused || !enabled || !(await chrome.permissions.contains({ permissions: ['nativeMessaging'] }))) {
+  if (!enabled || !(await chrome.permissions.contains({ permissions: ['nativeMessaging'] }))) {
     const old = port
     port = null
     old?.disconnect()
+    detected = ''
+    nativeVariant = missing
     sync.profile()
     profile = ''
     version = ''
@@ -516,6 +547,8 @@ async function connect() {
     const reason = chrome.runtime.lastError?.message
     if (port !== channel) return
     port = null
+    detected = ''
+    nativeVariant = missing
     sync.profile()
     profile = ''
     version = ''
@@ -526,23 +559,45 @@ async function connect() {
   })
   channel.onMessage.addListener((state) =>
     enqueue(async () => {
-      if (port !== channel || paused || typeof state.profile !== 'string') return
+      if (port !== channel || typeof state.profile !== 'string') return
       const { active } = await session.get('active')
+      detected = ''
+      if (opaque(state.network)) {
+        if (manual) {
+          manual = ''
+          await local.remove('manual')
+        }
+        detected = Object.keys(networks).find((id) => networks[id].fingerprint === state.network)
+        if (!detected) {
+          detected = newId()
+          networks[detected] = {
+            fingerprint: state.network,
+            name: 'Сеть ' + (Object.keys(networks).length + 1),
+          }
+          await local.set({ networks })
+        }
+      }
+      nativeVariant = profileFrom(state)
+      if (opaque(nativeVariant) && !profiles[nativeVariant]) {
+        profiles[nativeVariant] = state.snapshot
+        await local.set({ profiles })
+      }
       sync.profile(state)
-      profile = state.profile.slice(0, 120)
+      profile = state.profile.startsWith('Встроенный ·') ? 'V2DPI · встроенный' : state.profile.slice(0, 120)
       version = typeof state.version === 'string' ? state.version.slice(0, 24) : ''
       excluded = policy(state)
       generation = excluded.verified ? crypto.randomUUID() : 0
+      if (active && active.network !== current().network) await marker('ERR_NETWORK_CHANGED')
       if (!active || active.profile !== profile || active.generation !== state.generation)
         await marker(active?.profile === profile ? 'reconnect' : 'profile')
-      await session.set({ active: { profile, generation: state.generation }, live: profile })
+      await session.set({ active: { ...current(), profile, generation: state.generation }, live: profile })
     }),
   )
 }
 chrome.alarms.onAlarm.addListener(({ name }) => {
   if (name === 'netlog')
     enqueue(async () => {
-      if (paused || !sync.source) return
+      if (!sync.source) return
       await flush()
       await flushAccess()
       await sync.seal()

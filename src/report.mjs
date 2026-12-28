@@ -25,11 +25,18 @@ export function accessRows(data) {
     if (event.label !== 'geminiRegion') continue
     if (
       rows.some(
-        (r) => r.site === 'gemini.google.com' && r.kind === 'region' && Math.abs(r.time - event.time) < 3000,
+        (r) =>
+          r.site === 'gemini.google.com' &&
+          r.kind === 'region' &&
+          Math.abs((r.noticed ?? r.time) - event.time) < 3000 &&
+          r.network === event.network &&
+          r.variant === event.variant,
       )
     )
       continue
     rows.push({
+      network: event.network,
+      variant: event.variant,
       site: 'gemini.google.com',
       target: 'gemini.google.com',
       kind: 'region',
@@ -130,7 +137,6 @@ export function buildReport(data, version, now = Date.now()) {
     fields(
       'За 7 дней с ' + stamp(stats.start),
       data.all ? 'Доступ сейчас ко всем сайтам' : 'Доступ сейчас только к YouTube',
-      data.paused && 'Сбор на паузе',
     ),
     fields('V2DPI', data.version, profile(data.profile) || 'нет данных о профиле'),
     'Сетевые сбои · ' + stats.failed + ' из ' + stats.total + ' запросов',
@@ -181,20 +187,4 @@ export function buildReport(data, version, now = Date.now()) {
     data.past.map((r) => cache(r)),
   )
   return lines.join('\r\n') + '\r\n'
-}
-
-export function downloadReport(data, version) {
-  const now = new Date()
-  const file = new Blob(['\uFEFF', buildReport(data, version, now.getTime())], {
-    type: 'text/plain;charset=utf-8',
-  })
-  const link = document.createElement('a')
-  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-  link.download = 'Network-Journal-' + local.toISOString().slice(0, 19).replaceAll(':', '-') + '.txt'
-  link.href = URL.createObjectURL(file)
-  try {
-    link.click()
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000)
-  }
 }

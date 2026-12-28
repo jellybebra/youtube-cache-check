@@ -45,3 +45,25 @@ test('sync configuration forbids insecure remote origins and embedded credential
   }
   assert.ok(settings({ ...base, origin: 'https://example.org' }))
 })
+
+test('keep per-network and per-profile YouTube denominators in a shared sync interval', () => {
+  const row = {
+    time: 1,
+    kind: 'network',
+    code: 'ok',
+    count: 1,
+    network: 'aaaaaaaaaaaaaaaa',
+    variant: 'bbbbbbbbbbbbbbbb',
+  }
+  const video = { ...row, service: 'youtube' }
+  assert.deepEqual(
+    aggregate([
+      row,
+      video,
+      video,
+      { ...video, network: '1111111111111111' },
+      { ...video, variant: '2222222222222222' },
+    ]).map((r) => r.count),
+    [1, 2, 1, 1],
+  )
+})

@@ -44,7 +44,7 @@ try {
     ],
     'outage.example.org': [503, '<h1>Service Unavailable</h1>'],
     'cdn.example.org': [403, 'denied'],
-    'paused.example.org': [403, '<h1>Доступ запрещён</h1>'],
+    'static.example.org': [200, 'ok'],
   }
   await ctx.route('https://**/*', (r) => {
     const [status, body] = cases[new URL(r.request().url()).hostname] ?? [200, 'ok']
@@ -57,14 +57,16 @@ try {
   })
   await popup.goto(popupUrl)
   popup.setDefaultTimeout(5000)
-  const open = () => popup.getByRole('tab', { name: 'Доступ', exact: true }).click()
-  await open()
-  await popup.getByText('За этот период отказов нет').waitFor()
+  const row = (host) => popup.locator('.row').filter({ hasText: host })
+  await popup.getByText('Нет запросов за период').waitFor()
+  assert.equal(await popup.getByRole('tab', { name: 'Доступ' }).count(), 0)
   const goto = async (hostname) => {
     await site.goto('https://' + hostname + '/PRIVATE?token=SECRET')
     await site.waitForFunction(() => document.readyState === 'complete')
   }
   await goto('ok.example.org')
+  await popup.locator('.metrics span').filter({ hasText: 'из 1 запроса' }).waitFor()
+  assert.equal(await popup.locator('.row').count(), 0)
   await goto('outage.example.org')
   await goto('garden.example.org')
   await popup.getByText('garden.example.org', { exact: false }).waitFor()
@@ -72,9 +74,13 @@ try {
   await popup.getByText('music.example.org', { exact: false }).waitFor()
   await goto('books.example.org')
   await goto('news.example.org')
-  await popup.locator('summary').getByText('Cloudflare 1020', { exact: false }).waitFor()
+  await row('news.example.org').click()
+  await popup.getByText('Cloudflare 1020').waitFor()
+  assert.match(await row('news.example.org').innerText(), /100%/)
+  await row('news.example.org').click()
   await goto('video.example.org')
   await site.evaluate(async () => {
+    await fetch('https://static.example.org/path?token=SECRET')
     for (let i = 0; i < 3; i++) await fetch('https://cdn.example.org/api/path?token=SECRET')
     const alert = document.createElement('div')
     alert.setAttribute('role', 'alert')
@@ -82,7 +88,15 @@ try {
     document.body.append(alert)
     setTimeout(() => alert.remove(), 120)
   })
-  await popup.locator('summary').getByText('Ограничение по региону', { exact: false }).waitFor()
+  await row('video.example.org').click()
+  await popup.getByText('Ограничение по региону').waitFor()
+  await popup.locator('.failure').first().getByText('cdn.example.org').waitFor()
+  assert.equal(await popup.locator('.failure').first().locator('b').textContent(), '3')
+  assert.match(await row('video.example.org').innerText(), /80%/)
+  assert.equal(await popup.locator('.failure').count(), 2)
+  assert.equal(await popup.locator('.failure').filter({ hasText: 'HTTP 403' }).count(), 1)
+  assert.match(await row('garden.example.org').innerText(), /100%/)
+  assert.match(await row('music.example.org').innerText(), /100%/)
   const rows = await entries()
 
   assert.equal(rows.length, 6)
@@ -94,24 +108,13 @@ try {
   assert.equal(rows.find((r) => r.target === 'cdn.example.org').count, 3)
   assert(!rows.some((r) => r.site === 'ok.example.org' || r.site === 'outage.example.org'))
   assert.doesNotMatch(JSON.stringify(rows), /PRIVATE|SECRET|Ray ID|https:/)
-  await popup.evaluate(() =>
-    Object.defineProperty(navigator, 'clipboard', {
-      value: {
-        writeText: async (text) => {
-          window.report = text
-        },
-      },
-    }),
-  )
-  await popup.getByRole('button', { name: 'Отчёт', exact: true }).click()
-  const text = await popup.evaluate(() => window.report)
-  assert.match(text, /cdn.example.org/)
-  assert.match(text, /Cloudflare 1020/)
-  assert.doesNotMatch(text, /PRIVATE|SECRET|Ray ID|https:/)
-  await popup.locator('select').selectOption('request')
-  assert.equal(await popup.locator('.accessGroup').count(), 1)
-  await popup.locator('select').selectOption('page')
-  assert.equal(await popup.locator('.accessGroup').count(), 5)
+  assert.equal(await popup.locator('.chart').count(), 1)
+  assert.equal(await row('video.example.org').locator('b').textContent(), '4')
+  assert.equal(await popup.locator('.metrics strong').textContent(), '9')
+  assert.equal(await popup.locator('.metrics b').textContent(), '81,8%')
+  assert.match(await popup.locator('.metrics span').innerText(), /из 11/)
+  assert.equal(await row('ok.example.org').count(), 0)
+  assert.doesNotMatch(JSON.stringify(await data()), /PRIVATE|SECRET|Ray ID|https:/)
   if (process.env.JOURNAL_SHOTS) {
     for (const [name, width, height, colorScheme] of [
       ['normal', 1000, 700, 'light'],
@@ -121,33 +124,25 @@ try {
       await popup.setViewportSize({ width, height })
       await popup.emulateMedia({ colorScheme })
       await popup.goto(popupUrl + (name === 'popup' ? '' : '?full'))
-      await open()
-      await popup.getByText('video.example.org', { exact: false }).click()
-      await popup.getByText('cdn.example.org', { exact: true }).waitFor()
+      await row('video.example.org').click()
+      await popup.getByText('cdn.example.org', { exact: true }).first().waitFor()
       assert(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       await popup.screenshot({ path: 'node_modules/' + name + '-access.png', fullPage: true })
       for (const [tab, id] of [
-        ['Обзор', 'summary'],
-        ['YouTube', 'youtube'],
         ['События', 'events'],
+        ['Назад к обзору', 'summary'],
       ]) {
-        await popup.getByRole('tab', { name: tab, exact: true }).click()
+        await popup.getByRole('button', { name: tab, exact: true }).click()
         await popup.screenshot({ path: 'node_modules/' + name + '-' + id + '.png', fullPage: true })
       }
     }
   }
-  await popup.getByRole('button', { name: 'Пауза' }).click()
-  await goto('paused.example.org')
-  await popup.getByRole('button', { name: 'Продолжить' }).click()
-  await site.evaluate(() => document.body.offsetWidth)
-  await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'list' }))
-  assert.deepEqual(await entries(), rows)
   await popup.getByRole('button', { name: 'Настройки' }).click()
   await popup.getByRole('button', { name: 'Очистить журнал', exact: true }).click()
   await popup.getByRole('button', { name: 'Удалить', exact: true }).click()
-  await popup.getByRole('tab', { name: 'Обзор', selected: true }).waitFor()
+  await popup.locator('.metrics').waitFor()
   assert.deepEqual(await entries(), [])
-  console.log('PASS access groups, Cloudflare, HTTP 200, API, privacy, filters, pause')
+  console.log('PASS access groups, Cloudflare, HTTP 200, API, privacy, rates, clear')
 } finally {
   await ctx.close()
   await rm(root, { recursive: true, force: true })

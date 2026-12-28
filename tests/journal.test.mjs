@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { add, bucket, classify, group, parseArchive, summarize, WEEK } from '../extension/journal.mjs'
+import { add, bucket, classify, group, summarize, WEEK } from '../extension/journal.mjs'
 const now = Date.now()
 const req = {
   url: 'https://video.twimg.com/test.mp4?token=secret',
@@ -47,18 +47,166 @@ test('domain, category and time windows use consistent denominators', () => {
   assert.deepEqual([detail.total, detail.failed, detail.rows[0].name], [2, 1, 'rr1.googlevideo.com'])
   assert.equal(group('notyoutube.com'), 'notyoutube.com')
 })
-test('old exports are separate from charts, and truncated counts are rejected', () => {
-  const t =
-    'demo.example · 2 сб.\r\n1 дн. · 0 ошибок открытия страницы · 14.12.2026, 12:32:42 · ERR_TIMED_OUT ×2'
-  assert.equal(parseArchive(t)[0].codes.ERR_TIMED_OUT, 2)
-  assert.throws(() => parseArchive(t.slice(0, -1)))
-  assert.throws(() => parseArchive('not a journal'))
+test('one bucket preserves every network and profile, including successful requests and legacy data', async () => {
+  const { blockKey } = await import('../extension/context.mjs')
+  const home = '1111111111111111',
+    work = '2222222222222222'
+  const first = 'aaaaaaaaaaaaaaaa',
+    second = 'bbbbbbbbbbbbbbbb'
+  const blocks = {}
+  function capture(network, variant, total, failed) {
+    const key = blockKey(bucket(now), { network, variant })
+    for (let i = 0; i < total; i++)
+      add((blocks[key] ??= {}), {
+        time: now,
+        host: 'www.youtube.com',
+        kind: 'Медиа',
+        code: i < failed ? 'HTTP_503' : undefined,
+      })
+  }
+  capture(home, first, 20, 2)
+  capture(home, second, 80, 0)
+  capture(work, first, 3, 3)
+  capture('unknown', 'unknown', 2, 1)
+  const stats = (scope) => summarize(blocks, now, 24, 'Медиа', '', scope)
+  const all = stats()
+  assert.equal(all.rows[0].comparisons.size, 4)
+  assert.deepEqual([all.rows[0].total, all.rows[0].failed], [105, 6])
+  assert.equal(stats({ network: home }).points.at(-1).total, 100)
+  assert.equal(stats({ network: home }).points.at(-1).failed, 2)
+  const healthy = stats({ network: home, variant: second })
+  assert.deepEqual(healthy.rows, [])
+  assert.deepEqual([healthy.failed, healthy.total, healthy.points.at(-1).total], [0, 80, 80])
+  assert.equal(stats({ network: work, variant: second }).total, 0)
+  assert.equal(stats({ network: 'unknown' }).failed, 1)
+  assert.equal(stats({ variant: first }).total, 23)
 })
 
-test('CDN migration keeps delays and errors without mixing them into the graph', async () => {
-  const { parseCDN } = await import('../extension/journal.mjs')
-  const text = 'rr2.googlevideo.com ×3 Ответ ≥ 3 с · 2 Сеть · 1 16.12.2026, 13:38:53'
-  const row = parseCDN(text)['rr2.googlevideo.com']
-  assert.deepEqual([row.slow, row.network], [2, 1])
-  assert.throws(() => parseCDN(text.replace('×3', '×2')))
+test('Cudy catalogue identifies changes without storing source lists or router secrets', async () => {
+  const { cudySnapshot } = await import('../extension/context.mjs')
+  const sample = { revision: 34, quic: ['private.example'], passwall: { ai: ['other.example'] } }
+  const one = await cudySnapshot(JSON.stringify(sample))
+  assert.doesNotMatch(JSON.stringify(one), /example/)
+  assert.equal(one.counts.quic, 1)
+  assert.notEqual(one.id, (await cudySnapshot(JSON.stringify({ ...sample, quic: ['another.example'] }))).id)
+  await assert.rejects(cudySnapshot('{"password":"oops"}'))
+})
+
+test('denials update the site, chart and profile together without duplicating 200 and 503 pages', () => {
+  const network = '1111111111111111',
+    variant = 'aaaaaaaaaaaaaaaa'
+  const site = 'shop.example',
+    key = 'b' + bucket(now) + ':' + network + ':' + variant
+  const blocks = { [key]: {} },
+    access = []
+  for (const status of [200, 503, 403, 451, 401]) {
+    const event = classify({
+      ...req,
+      method: 'GET',
+      type: 'main_frame',
+      url: 'https://shop.example/private?token=SECRET',
+      statusCode: status,
+    })
+    if (event) add(blocks[key], event)
+    access.push({
+      site,
+      target: site,
+      network,
+      variant,
+      status,
+      time: now,
+      scope: 'page',
+      kind: 'denied',
+      method: 'GET',
+    })
+  }
+  access.push({
+    site,
+    target: 'cdn.example',
+    network,
+    variant,
+    status: 403,
+    time: now,
+    scope: 'request',
+    kind: 'denied',
+    count: 3,
+  })
+  const merged = summarize(blocks, now, 24, 'Все', '', { network, variant, access })
+  const row = merged.rows[0]
+  for (const part of [merged, row, merged.points.at(-1), [...row.comparisons.values()][0]]) {
+    assert.equal(part.total, 8)
+    assert.equal(part.failed, 8)
+  }
+  assert.equal(row.denied, 8)
+  assert.equal(row.failures.length, 6)
+  assert.equal(row.failures.reduce((sum, item) => sum + item.count, 0), row.failed)
+  assert.equal(row.failures[0].host, 'cdn.example')
+  assert.equal(row.failures.filter((r) => r.code === 'HTTP_200').length, 1)
+  assert.equal(row.failures.find((r) => r.host === 'cdn.example').count, 3)
+  assert.doesNotMatch(JSON.stringify(row.failures), /SECRET|private|token/)
+  assert.equal(summarize(blocks, now, 24, 'Все', '', { network: '2222222222222222', access }).total, 0)
+  assert.equal(summarize(blocks, now, 24).total, 2)
+})
+
+test('rank failures by full counts for the selected period across buckets, methods and targets', () => {
+  const blocks = {}
+  function capture(n, method, statusCode, age, host = 'video.twimg.com') {
+    const timeStamp = now - age * 3600000
+    const block = (blocks['b' + bucket(timeStamp)] ??= {})
+    for (let i = 0; i < n; i++)
+      add(
+        block,
+        classify({
+          ...req,
+          url: 'https://' + host + '/test.mp4?token=secret',
+          method,
+          statusCode,
+          timeStamp,
+          initiator: 'https://app.example/',
+        }),
+      )
+  }
+  capture(70, 'POST', 503, 8)
+  capture(16, 'POST', 503, 1)
+  capture(5, 'GET', 503, 1)
+  capture(4, 'GET', 503, 1, 'cdn.example')
+  capture(2, 'GET', 502, 0)
+  capture(120, 'GET', 200, 0)
+  const [row] = summarize(blocks, now, 24).rows
+  assert.equal(row.total, 217)
+  assert.equal(row.failed, 97)
+  assert.deepEqual(
+    row.failures.map((r) => [r.count, r.host, r.method, r.code]),
+    [
+      [86, 'video.twimg.com', 'POST', 'HTTP_503'],
+      [5, 'video.twimg.com', 'GET', 'HTTP_503'],
+      [4, 'cdn.example', 'GET', 'HTTP_503'],
+      [2, 'video.twimg.com', 'GET', 'HTTP_502'],
+    ],
+  )
+  assert.equal(summarize(blocks, now, 6).rows[0].failures[0].count, 16)
+  assert.doesNotMatch(JSON.stringify(blocks), /secret|mp4|successes|errors/)
+})
+
+test('old code totals remain exact with incomplete method data and new failures', () => {
+  const block = {
+    '@old.example': {
+      total: 35,
+      failed: 35,
+      last: now,
+      codes: { HTTP_503: 35 },
+      types: {},
+      errors: [[now, 'GET', 'HTTP_503', false]],
+    },
+  }
+  add(block, { time: now, host: 'old.example', kind: 'API', method: 'POST', code: 'HTTP_503' })
+  const [row] = summarize({ ['b' + bucket(now)]: block }, now, 24).rows
+  assert.deepEqual(
+    row.failures.map((r) => [r.method, r.count]),
+    [
+      ['', 34],
+      ['GET', 1],
+      ['POST', 1],
+    ],
+  )
 })

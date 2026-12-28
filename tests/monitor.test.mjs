@@ -71,7 +71,7 @@ test('mixed failures count once, slow 5xx stays a server failure', () => {
   assert.equal(state.pending.length, 128)
 })
 
-test('worker, concurrent writes, restart, pause and clear', async t => {
+test('worker, concurrent writes, restart, legacy pause migration and clear', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10 })
   const events = {}
   let data = {}
@@ -150,14 +150,13 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
 
   assert.equal(disk.b0['@'+host].total,259)
   assert.equal(disk.b0['@'+host].failed,9)
-  await runtime.sendMessage({type:'pause',value:true})
-  const frozen=structuredClone(disk)
+  disk.paused=true
+  await import('../extension/worker.mjs?legacyPause')
   events.onBeforeRequest(base)
   events.onErrorOccurred({...base,error:'net::ERR_FAILED'})
   await runtime.sendMessage('list')
-  assert.deepEqual(disk,frozen)
-  await runtime.sendMessage({type:'pause',value:false})
-  delete disk.paused
+  assert.equal(disk.paused,undefined)
+  assert.equal(disk.b0['@'+host].failed,10)
   events.onBeforeRequest(base)
   const hidden = { ...base, requestId: '42', url: base.url.replace('rr1', 'rr3') }
   events.onBeforeRequest(hidden)
@@ -236,6 +235,27 @@ test('worker, concurrent writes, restart, pause and clear', async t => {
   assert.doesNotMatch(JSON.stringify(disk),/secret|private|videoplayback/)
   await runtime.sendMessage('clear')
   assert.equal((await runtime.sendMessage('list')).switches.length,0)
+  // A native transition can arrive before the first half-second write.
+  const sendState = (network,id) => notify({
+    profile:'V2DPI · '+id.slice(0,6), generation:'3', verified:true,
+    network, snapshot:{id,routes:{youtube:'warp'},counts:{DNS:1}}
+  })
+  const a = 'aaaaaaaaaaaaaaaa', b = 'bbbbbbbbbbbbbbbb'
+  sendState(a,a)
+  events.onCompleted({...media,statusCode:200})
+  sendState(a,b)
+  events.onCompleted({...media,statusCode:503})
+  sendState(b,b)
+  events.onCompleted({...media,statusCode:200})
+  const history=await runtime.sendMessage('list')
+  const ids = Object.keys(history.networks)
+  assert.equal(ids.length,2)
+  assert.equal(history.blocks['b0:'+ids[0]+':'+a]['@'+host].failed,0)
+  assert.equal(history.blocks['b0:'+ids[0]+':'+b]['@'+host].failed,1)
+  assert.equal(history.blocks['b0:'+ids[1]+':'+b]['@'+host].total,1)
+  assert.equal(history.profiles[a].routes.youtube,'warp')
+  await runtime.sendMessage('clear')
+  assert.deepEqual((await runtime.sendMessage('list')).blocks,{})
   await runtime.sendMessage({type:'profile', value:false})
   events.onBeforeRequest(media)
   events.onErrorOccurred(failure)

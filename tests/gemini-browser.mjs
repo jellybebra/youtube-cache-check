@@ -37,7 +37,7 @@ try {
   await site.goto('https://gemini.google.com/app/private-chat')
   await popup.goto(popupUrl)
   popup.setDefaultTimeout(4000)
-  const openEvents = () => popup.getByRole('tab', { name: 'События' }).click()
+  const openEvents = () => popup.getByRole('button', { name: 'События', exact: true }).click()
   await openEvents()
   const toast = (message) =>
     site.evaluate((s) => {
@@ -66,22 +66,11 @@ try {
   assert.equal(first.requests.length, 3)
   assert(first.requests.some((r) => r.code === 'HTTP 200' && r.generate))
   assert.equal((await events()).length, 1)
-  await popup.evaluate(() => {
-    Object.defineProperty(navigator, 'clipboard', {
-      value: {
-        writeText: async (text) => {
-          window.report = text
-        },
-      },
-    })
-  })
-  await popup.getByRole('button', { name: 'Отчёт', exact: true }).click()
-  const text = await popup.evaluate(() => window.report)
-  assert.match(text, /Генерация · HTTP 200/)
+  assert.equal(await popup.getByRole('button', { name: 'Отчёт' }).count(), 0)
+  const text = await popup.locator('.geminiBody').innerText()
+  assert.match(text, /Генерация/)
+  assert.match(text, /HTTP 200/)
   assert.doesNotMatch(text, /PRIVATE|SECRET|private-chat|StreamGenerate|https:/)
-  await popup.getByRole('button', { name: 'Пауза' }).click()
-  await toast('Something went wrong (1060)')
-  await popup.getByRole('button', { name: 'Продолжить' }).click()
   assert.deepEqual(await events(), [first])
   await site.reload()
   await site.evaluate(() =>
@@ -108,11 +97,11 @@ try {
       await popup.getByText('Gemini · Сбой запроса').click()
       assert(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       await popup.screenshot({ path: 'node_modules/' + name + '.png', fullPage: true })
-      await popup.getByRole('tab', { name: 'Обзор' }).click()
+      await popup.getByRole('button', { name: 'Назад к обзору' }).click()
       await popup.screenshot({ path: 'node_modules/' + name + '-overview.png', fullPage: true })
     }
   }
-  console.log('PASS Gemini notices, isolation, transport failures, privacy and report')
+  console.log('PASS Gemini notices, isolation, transport failures, privacy and request list')
 } finally {
   await ctx.close()
   await rm(root, { recursive: true, force: true })

@@ -66,13 +66,14 @@ try {
   assert.equal(await ask(other, '/videoplayback?test=1'), 200)
   await video.close()
   await panel.waitForFunction(async () => !(await chrome.declarativeNetRequest.getSessionRules()).length)
-  await panel.getByRole('tab', { name: 'YouTube' }).click()
-  await panel.locator('.row').first().click()
-  await panel.getByText(/Не подтверждено/).waitFor({ timeout: 4000 })
-  await panel.getByRole('button', { name: 'В историю' }).click()
-  await panel.getByText('Новых эпизодов нет').waitFor({ timeout: 3000 })
-  await panel.getByRole('button', { name: /История 1/ }).click()
-  await panel.getByText(host).waitFor()
+  await panel.waitForFunction(
+    async (host) =>
+      (await chrome.storage.local.get('journal')).journal?.[host]?.retry?.status?.includes('Не подтверждено'),
+    host,
+    { timeout: 4000 },
+  )
+  await panel.locator('.metrics').waitFor()
+  assert.ok((await panel.locator('.row b').allTextContents()).every((count) => count !== '0'))
   // No usable host yet. A retry should still be available, with no network rule.
   await other.goto(url + '&unknown=1&t=1116s', { waitUntil: 'domcontentloaded' })
   await other.locator('body > div:not(#movie_player)').waitFor({ timeout: 9000 })
@@ -85,7 +86,7 @@ try {
   assert.deepEqual(await rules(), [])
   const saved = await panel.evaluate(() => chrome.storage.local.get(null))
   assert.doesNotMatch(JSON.stringify(saved), /redacted|XXXX|videoplayback/)
-  console.log('Retry, tab isolation, rollback and history OK')
+  console.log('Retry, tab isolation, rollback and inline failures OK')
 } finally {
   await context.close()
 }

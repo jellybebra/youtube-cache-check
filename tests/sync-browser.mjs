@@ -101,6 +101,16 @@ try {
     JSON.stringify({ origin, source: 'pc-cudy', token: env.PC_TOKEN }),
   )
   await start()
+  await page.getByLabel('Название сети').fill('PRIVATE_NETWORK')
+  await page.getByRole('button', { name: 'Сохранить' }).click()
+  await page.locator('input[accept=".json"]').setInputFiles({
+    name: 'shared-rules.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(
+      JSON.stringify({ revision: 34, quic: ['PRIVATE_SITE'], passwall: { ai: ['PRIVATE_HOST'] } }),
+    ),
+  })
+  await page.getByText(/Cudy 34/).waitFor()
   assert.equal(await worker.evaluate(async () => (await chrome.alarms.get('netlog')).periodInMinutes), 5)
   await browser.route('https://www.youtube.com/**', (r) =>
     r.fulfill({ contentType: 'text/html', body: '<main>PRIVATE_PAGE</main>' }),
@@ -169,11 +179,24 @@ try {
       .length,
     1,
   )
+  assert.ok(
+    rows.some(
+      (r) =>
+        r.code === 'ok' &&
+        r.service === 'youtube' &&
+        !r.host &&
+        r.network?.length === 16 &&
+        r.variant?.length === 16,
+    ),
+  )
   assert.ok(rows.some((r) => r.kind === 'youtube' && r.code === 'server'))
   assert.doesNotMatch(JSON.stringify(list), /PRIVATE|videoplayback|cookie|https?:|Authorization/i)
   await page.reload()
   await page.getByRole('button', { name: 'Настройки' }).click()
-  await page.getByText(/Отправлено/).waitFor()
+  await page
+    .locator('.settings')
+    .getByText(/Отправлено/)
+    .waitFor()
   await screens(page, 'online')
   const view = await browser.newPage()
   await view.setExtraHTTPHeaders(auth)

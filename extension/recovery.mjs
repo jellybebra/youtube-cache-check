@@ -37,24 +37,6 @@ export function watch(url) {
   } catch {}
 }
 
-export async function probe(host) {
-  if (!edge.test(host) && host !== 'www.youtube.com') throw Error('Invalid host')
-  const start = Date.now()
-  try {
-    const res = await fetch('https://' + host + '/generate_204', {
-      credentials: 'omit',
-      cache: 'no-store',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(6000),
-    })
-    await res.body?.cancel()
-    return 'HTTP ' + res.status + ' · ' + (Date.now() - start) + ' мс'
-  } catch (e) {
-    return e.name === 'TimeoutError' ? 'Таймаут' : 'Нет ответа'
-  }
-}
-
 export function combine(journal, imported) {
   for (const [host, old] of Object.entries(imported)) {
     const row = (journal[host] ??= { network: 0, server: 0, slow: 0 })

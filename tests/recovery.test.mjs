@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { watch, rule, pickEdge, report, combine, probe } from '../extension/recovery.mjs'
+import { watch, rule, pickEdge, report, combine } from '../extension/recovery.mjs'
 import { add, classify, summarize, bucket } from '../extension/journal.mjs'
 import { empty, sample } from '../extension/monitor.mjs'
 
@@ -49,12 +49,11 @@ test('icon uses the requesting site, playback aliases are tracked, no links save
   assert.equal(sample('error', d).host, alias)
   assert.doesNotMatch(JSON.stringify(b), /secret|watch|XXXX/)
 })
-test('reports preserve separate outcomes and reject arbitrary probes', async () => {
+test('reports preserve separate outcomes', () => {
   const row = { network: 3, server: 0, slow: 0, retry: { status: 'Видео продолжилось', at: 10 } }
   const j = combine({ [host]: row }, { [host]: { network: 1, slow: 1, lastAt: 9 } })
   assert.equal(j[host].network, 4)
   const text = report([{ ...j[host], host }], { version: '1', excluded: [host] }, [])
   assert.match(text, /Видео продолжилось/)
   assert.match(text, /исключён/)
-  await assert.rejects(probe('example.com'))
 })

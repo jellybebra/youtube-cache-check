@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Read profile label, app version and excluded YouTube cache names. Never pass full settings to Chrome."""
+"""Local network and profile metadata only. Never pass raw settings to Chrome."""
 import hashlib
 import json
+from collections import Counter
 import plistlib
 import re
 from pathlib import Path
@@ -76,6 +77,62 @@ def active_selection(item):
         return False
 
 
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def network():
+    # Ignore tunnel interfaces. On recent macOS versions SSID is often redacted.
+    def run(*args):
+        return subprocess.check_output(args, text=True, timeout=2, stderr=subprocess.DEVNULL)
+
+    try:
+        devices = run('/usr/sbin/scutil', '--nwi').split('Network interfaces:')[-1].split()
+        for device in devices:
+            if not re.fullmatch(r'en\d+', device):
+                continue
+            summary = run('/usr/sbin/ipconfig', 'getsummary', device)
+            ssid = re.search(r'^  SSID : (.+)$', summary, re.M)
+            if ssid and ssid[1] != '<redacted>':
+                return fingerprint(['wifi', ssid[1]])
+            if ssid:
+                wifi = subprocess.run(['/usr/sbin/scutil'], input=f'show State:/Network/Interface/{device}/AirPort\n',
+                                      text=True, capture_output=True, timeout=2).stdout
+                match = re.search(r'^  ProfileID : ([a-fA-F0-9]{64})$', wifi, re.M)
+                if match and match[1].strip('0'):
+                    return fingerprint(['profile', match[1]])
+            router = re.search(r'^\s*Router : ([0-9.]+)$', summary, re.M)
+            if router:
+                arp = run('/usr/sbin/arp', '-n', router[1])
+                mac = re.search(r' at ((?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}) on ' + device + r'\b', arp)
+                if mac:
+                    return fingerprint(['gateway', mac[1]])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def snapshot(item, version):
+    routes = item.get('routes') or {}
+    modes = {'zapret', 'vless', 'warp', 'direct', 'ws', 'block', 'reject', 'off'}
+    safe = {}
+    for key in ('youtube', 'twitter', 'meta', 'discord', 'telegram', 'ru', 'foreign', 'remaining', 'rkn'):
+        value = routes.get(key)
+        if key == 'rkn' and isinstance(value, dict):
+            for part in ('withZapret', 'withoutZapret'):
+                if value.get(part) in modes:
+                    safe[part] = value[part]
+        elif isinstance(value, str) and value in modes:
+            safe[key] = value
+    policy = item.get('policy') or {}
+    sections = Counter(e.get('section') for e in policy.get('entries', [])
+                       if e.get('section') in ('DNS', 'Списки DPI', 'Маршрутизация', 'Захват трафика', 'DPI'))
+    # Include rule contents in the identity even when the visible route choices match.
+    variant = fingerprint([version, item.get('key'), routes, policy, item.get('fastRetry')])
+    return dict(id=variant, version=version, routes=safe, counts=dict(sections),
+                builtin=str(item.get('key', '')).startswith('recommended:'))
+
+
 def state():
     processes = subprocess.check_output(['/bin/ps', '-axo', 'pid=,comm='], text=True)
     pid = next((line.split()[0] for line in processes.splitlines()
@@ -85,30 +142,18 @@ def state():
     data = json.loads(SETTINGS.read_text())
     item = next((item for item in data.get('configurations', [])
                  if item['key'] == data.get('selectedProfileID')), {})
-    name = item.get('name', 'V2DPI')
-    # Custom labels can contain private text. Only export a stable opaque tag.
-    key = str(item.get('key') or '')
-    tag = 'custom-' + hashlib.sha256(key.encode()).hexdigest()[:12] if key else 'unknown'
-    if item.get('key', '').startswith('recommended:'):
-        routes = item.get('routes') or {}
-        if not routes:
-            legacy = item['key'].split(':')[1]
-            mode = 'vless' if legacy in ('blocked', 'all-vless', 'all-except-ru-vless') else 'zapret'
-            routes = {'youtube': mode, 'twitter': mode}
-        modes = {'zapret': 'zapret', 'vless': 'VLESS', 'warp': 'WARP'}
-        tag = 'builtin-' + '-'.join(
-            routes.get(k) if routes.get(k) in modes else 'other' for k in ('youtube', 'twitter'))
-        yt = modes.get(routes.get('youtube'), '—')
-        x = modes.get(routes.get('twitter'), '—')
-        name = f'Встроенный · YouTube и X — {yt}' if yt == x else f'Встроенный · YouTube — {yt}, X — {x}'
-    result = {'profile': str(name)[:120], 'generation': pid, 'tag': tag, 'verified': active_selection(item)}
-    if result['verified']:
-        result.update(cache_rules(item))
+    if not active_selection(item):
+        return {'profile': 'V2DPI · профиль не подтверждён', 'generation': pid, 'verified': False}
+    version = ''
     try:
         with open('/Applications/V2DPI.app/Contents/Info.plist', 'rb') as stream:
-            result['version'] = plistlib.load(stream)['CFBundleShortVersionString']
+            version = plistlib.load(stream)['CFBundleShortVersionString']
     except (OSError, ValueError, KeyError, plistlib.InvalidFileException):
         pass
+    info = snapshot(item, version)
+    result = dict(profile='V2DPI · ' + info['id'][:6], generation=pid, version=version,
+                  verified=True, snapshot=info, tag='custom-' + info['id'][:12])
+    result.update(cache_rules(item))
     return result
 
 
@@ -119,6 +164,7 @@ def main():
             current = state()
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             current = {'profile': 'Профиль неизвестен', 'generation': ''}
+        current['network'] = network()
         if current != previous:
             payload = json.dumps(current).encode()
             sys.stdout.buffer.write(struct.pack('=I', len(payload)) + payload)
