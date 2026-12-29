@@ -194,6 +194,32 @@ function collectFailures(groups, host, data) {
   }
 }
 
+// Older versions counted network events as failed requests in the same bucket.
+// Correct those totals on read without rewriting the stored history.
+function withoutNetworkChanges(data) {
+  if (!data.failed) return data
+  function removeChanges(codes) {
+    let removed = 0
+    for (const code of changes) {
+      removed += codes[code] ?? 0
+      delete codes[code]
+    }
+    return removed
+  }
+  const codes = { ...data.codes }
+  const removed = removeChanges(codes)
+  if (!removed) return data
+  const types = { ...data.types }
+  const byType = { ...data.byType }
+  for (const [kind, counts] of Object.entries(byType)) {
+    byType[kind] = { ...counts }
+    const n = removeChanges(byType[kind])
+    const [total, failed] = types[kind]
+    types[kind] = [total - n, failed - n]
+  }
+  return { ...data, total: data.total - removed, failed: data.failed - removed, codes, types, byType }
+}
+
 export function summarize(blocks, now, hours, filter = 'Все', domain = '', scope = {}) {
   const size = hours === 24 ? 4 * STEP : hours === 168 ? 24 * 4 * STEP : STEP
   const length = (hours * 3600000) / size
@@ -211,10 +237,11 @@ export function summarize(blocks, now, hours, filter = 'Все', domain = '', sc
     const { time, network, variant } = context
     if (!(time >= start && time < end)) continue
     const point = points[Math.floor((time - start) / size)]
-    for (const [label, data] of Object.entries(block)) {
+    for (const [label, stored] of Object.entries(block)) {
       const [host, site = host] = label.slice(1).split('|')
       const name = domain ? host : group(site)
       if (domain && group(site) !== domain) continue
+      const data = withoutNetworkChanges(stored)
       const [n, f] = filter === 'Все' ? [data.total, data.failed] : (data.types[filter] ?? [0, 0])
       if (!n) continue
       point.total += n

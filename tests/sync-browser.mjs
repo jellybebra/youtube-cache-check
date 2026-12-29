@@ -150,6 +150,13 @@ try {
   await site.evaluate(() =>
     fetch('https://rr1.googlevideo.com/videoplayback?id=PRIVATE_ID').then((r) => r.status),
   )
+  await browser.route('https://www.youtube.com/disconnected', (r) => r.abort('internetdisconnected'))
+  await site.evaluate(() => fetch('/disconnected').catch(() => null))
+  await until(() =>
+    worker.evaluate(async () =>
+      (await chrome.storage.local.get('events')).events?.some((e) => e.label === 'ERR_INTERNET_DISCONNECTED'),
+    ),
+  )
   await fire()
   await until(() =>
     worker.evaluate(async () => (await chrome.storage.local.get('netlogFailed')).netlogFailed),
@@ -173,6 +180,10 @@ try {
   await until(() => worker.evaluate(async () => !!(await chrome.storage.local.get('netlogLast')).netlogLast))
   const list = await read()
   const rows = list.flatMap((b) => b.rows)
+  assert.deepEqual(
+    rows.filter((r) => r.code === 'ERR_INTERNET_DISCONNECTED').map((r) => r.kind),
+    ['event'],
+  )
   assert.doesNotMatch(JSON.stringify(rows), ignored)
   assert.equal(
     rows.filter((r) => r.kind === 'network' && r.code === 'HTTP_503' && r.host === 'rr1.googlevideo.com')

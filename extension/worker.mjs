@@ -488,12 +488,12 @@ function capture(d) {
   enqueue(async () => {
     if (error && (await media(error))) return
     if (!event) return
+    if (event.change) return marker(event.code)
     Object.assign(event, current())
     if (d.type === 'main_frame') pageCompleted(d.tabId, d.requestId, event)
     event.diagnostic = sync.row('network', event.code || 'ok', event.host, event.time)
     pending.push(event)
     flushTimer ??= setTimeout(() => enqueue(flush), 500)
-    if (event.change) await marker(event.code)
   })
 }
 for (const name of ['onCompleted', 'onErrorOccurred'])

@@ -150,6 +150,15 @@ test('worker, concurrent writes, restart, legacy pause migration and clear', asy
 
   assert.equal(disk.b0['@'+host].total,259)
   assert.equal(disk.b0['@'+host].failed,9)
+  const labels = ['ERR_NETWORK_CHANGED', 'ERR_NETWORK_IO_SUSPENDED', 'ERR_INTERNET_DISCONNECTED']
+  const saved = structuredClone(disk.b0)
+  for (const code of labels) {
+    events.onErrorOccurred({ ...base, error: 'net::' + code })
+    events.onErrorOccurred({ ...base, requestId: 'other', error: 'net::' + code })
+  }
+  await runtime.sendMessage('list')
+  assert.deepEqual(disk.events.map(e => e.label), labels)
+  assert.deepEqual(disk.b0, saved)
   disk.paused=true
   await import('../extension/worker.mjs?legacyPause')
   events.onBeforeRequest(base)

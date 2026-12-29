@@ -47,6 +47,36 @@ test('domain, category and time windows use consistent denominators', () => {
   assert.deepEqual([detail.total, detail.failed, detail.rows[0].name], [2, 1, 'rr1.googlevideo.com'])
   assert.equal(group('notyoutube.com'), 'notyoutube.com')
 })
+test('historical network changes do not affect site, chart, profile or media totals', () => {
+  const block = {}
+  function capture(host, kind, code, count) {
+    for (let i = 0; i < count; i++)
+      add(block, { host, site: 'x.com', method: 'GET', time: now, kind, code })
+  }
+  capture('pbs.twimg.com', 'Картинки', 'ERR_CONNECTION_REFUSED', 21)
+  capture('video.twimg.com', 'Медиа', 'ERR_NETWORK_CHANGED', 10)
+  capture('video.twimg.com', 'Медиа', 'ERR_CONNECTION_RESET', 3)
+  capture('api.x.com', 'API', 'ERR_QUIC_PROTOCOL_ERROR', 3)
+  capture('api.x.com', 'API', 'ERR_NETWORK_IO_SUSPENDED', 2)
+  capture('x.com', 'Страницы', 'ERR_INTERNET_DISCONNECTED', 2)
+  capture('video.twimg.com', 'Медиа', undefined, 73)
+  const blocks = { ['b' + bucket(now)]: block }
+  const saved = structuredClone(blocks)
+  const stats = summarize(blocks, now, 24)
+  const [row] = stats.rows
+  const [profile] = row.comparisons.values()
+  for (const result of [stats, stats.points.at(-1), row, profile])
+    assert.deepEqual([result.failed, result.total], [27, 100])
+  assert.equal(row.failures.length, 3)
+  assert.deepEqual(row.types, { Картинки: 21, Медиа: 3, API: 3 })
+  assert.deepEqual(row.codes, { ERR_CONNECTION_REFUSED: 21, ERR_CONNECTION_RESET: 3, ERR_QUIC_PROTOCOL_ERROR: 3 })
+  const media = summarize(blocks, now, 24, 'Медиа')
+  assert.deepEqual([media.failed, media.total], [3, 76])
+  assert.deepEqual(media.rows[0].codes, { ERR_CONNECTION_RESET: 3 })
+  assert.equal(summarize(blocks, now, 24, 'Страницы').total, 0)
+  assert.deepEqual(blocks, saved)
+})
+
 test('one bucket preserves every network and profile, including successful requests and legacy data', async () => {
   const { blockKey } = await import('../extension/context.mjs')
   const home = '1111111111111111',
